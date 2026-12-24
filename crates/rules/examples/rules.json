@@ -1,0 +1,103 @@
+{
+ "default_policy": "deny",
+ "networks": [
+  {
+   "name": "local",
+   "networks": [
+    "192.0.2.0/24",
+    "198.51.100.0/24"
+   ]
+  },
+  {
+   "name": "lan",
+   "networks": [
+    "192.0.2.0/23"
+   ]
+  }
+ ],
+ "rules": [
+  {
+   "domain": "auth.example.com",
+   "resources": [
+    "^/people([/?].*)?$"
+   ],
+   "policy": "two_factor"
+  },
+  {
+   "domain": "auth.example.com",
+   "policy": "bypass"
+  },
+  {
+   "domain": "*.example.com",
+   "networks": [
+    "192.0.2.1/32"
+   ],
+   "policy": "deny"
+  },
+  {
+   "domain": [
+    "cockpit.example.com"
+   ],
+   "subject": [
+    "group:admin"
+   ],
+   "policy": "two_factor"
+  },
+  {
+   "domain": [
+    "cockpit.example.com"
+   ],
+   "policy": "deny"
+  },
+  {
+   "domain": "files.example.com",
+   "resources": [
+    "^/admin([/?].*)?$"
+   ],
+   "subject": [
+    [
+     "group:admin",
+     "user:alice"
+    ]
+   ],
+   "policy": "two_factor"
+  },
+  {
+   "domain": "files.example.com",
+   "resources": [
+    "^/admin([/?].*)?$"
+   ],
+   "policy": "deny"
+  },
+  {
+   "domain": "own.example.com",
+   "networks": [
+    "lan"
+   ],
+   "policy": "bypass"
+  },
+  {
+   "domain": "*.example.com",
+   "networks": [
+    "local"
+   ],
+   "policy": "bypass"
+  },
+  {
+   "domain": "*.example.com",
+   "subject": [
+    "group:admin",
+    "group:user"
+   ],
+   "policy": "two_factor"
+  },
+  {
+   "domain": "photos.example.com",
+   "methods": [
+    "GET"
+   ],
+   "subject": "group:friends",
+   "policy": "one_factor"
+  }
+ ]
+}

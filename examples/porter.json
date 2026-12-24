@@ -1,0 +1,64 @@
+{
+  "listen": "0.0.0.0:8090",
+  "proxies": ["172.31.255.10/32"],
+  "origin": "https://auth.example.org",
+  "domain": "example.org",
+  "database": "/data/porter.db",
+  "seal_key_file": "/run/secrets/seal.key",
+  "home": ["192.168.1.0/24"],
+  "owner_group": "admin",
+  "people": [
+    { "name": "admin", "email": "admin@example.org", "groups": ["admin"] },
+    { "name": "alice", "groups": ["user"], "password_hash_file": "/run/secrets/alice.argon2id" }
+  ],
+  "kept_names": ["admin", "administrator", "root"],
+  "gives": [
+    { "group": "films", "name": "Jellyfin: films" },
+    { "group": "photos", "name": "Photos" }
+  ],
+  "people_at_home_only": true,
+  "switching": { "always_key": ["admin"] },
+  "sessions": { "whole": 1209600, "idle": 259200, "short": 43200 },
+  "inside": { "listen": "0.0.0.0:8091", "key_file": "/run/secrets/gate.key", "groups": ["films"] },
+  "mail": {
+    "host": "mail.example.org",
+    "port": 465,
+    "user": "porter@example.org",
+    "password_file": "/run/secrets/mail.password",
+    "from": "porter@example.org"
+  },
+  "notify_url": "http://apprise:8000/notify/apprise",
+  "openid": {
+    "key_file": "/run/secrets/openid.pem",
+    "clients": [
+      {
+        "id": "photos",
+        "name": "Photos",
+        "auth": "basic",
+        "secret_hash_file": "/run/secrets/photos.sha256",
+        "redirects": ["https://photos.example.org/auth/callback"],
+        "scopes": ["openid", "profile", "email"],
+        "pkce": true,
+        "id_claims": ["email"],
+        "audience": [],
+        "logout": "http://photos:2283/api/oauth/backchannel-logout",
+        "opens": [
+          { "group": "admin", "both": true },
+          { "group": "photos", "both": false }
+        ]
+      }
+    ]
+  },
+  "rules": {
+    "default_policy": "deny",
+    "networks": [{ "name": "home", "networks": ["192.168.1.0/24"] }],
+    "rules": [
+      { "domain": "auth.example.org", "policy": "bypass" },
+      { "domain": "router.example.org", "subject": "group:admin", "policy": "two_factor" },
+      { "domain": "router.example.org", "policy": "deny" },
+      { "domain": "*.example.org", "networks": ["home"], "policy": "bypass" },
+      { "domain": "*.example.org", "subject": "group:admin", "policy": "two_factor" },
+      { "domain": "photos.example.org", "subject": "group:photos", "policy": "one_factor" }
+    ]
+  }
+}

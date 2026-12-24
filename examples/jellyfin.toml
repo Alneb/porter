@@ -1,0 +1,49 @@
+# porter jellyfin: every request to Jellyfin authenticated before it arrives.
+# Every key is checked at startup; unknown keys are an error. docs/JELLYFIN.md explains each.
+
+listen = "0.0.0.0:8092"
+state_file = "/data/jellyfin.json"              # hashes of issued tokens, never the tokens
+jellyfin_url = "http://jellyfin:8096"           # internal
+api_key_file = "/run/secrets/jellyfin-api-key"  # can act as any Jellyfin user: guard it
+public_origin = "https://jellyfin.example.com"
+base_path = "/porter"                           # the gate's own pages on that host
+porter_url = "http://porter:8091"               # its inner address
+porter_key_file = "/run/secrets/gate.key"       # the same as in porter's `inside`
+porter_origin = "https://auth.example.com"
+
+trusted_proxies = ["172.31.255.10/32"]          # the reverse proxy ONLY
+admin_networks = ["192.168.1.0/24"]             # where Jellyfin's administration works
+api_key_networks = []                           # where Jellyfin API keys work
+
+enforce = false                                 # false: refuse nothing, log what would be
+adopt_existing = true                           # keep today's sign-ins; turn off once enforcing
+browser = "choose"                              # form | choose | porter
+
+# Tell the owner, once a day per device, when somebody known is refused (enforcing only).
+# notify_url = "http://notify:8080/hook"
+
+# Media some apps fetch without a token, from an address that recently sent a valid one.
+lease_idle_hours = 2
+lease_max_hours = 24
+
+# Jellyfin accounts that belong to one of porter's people. Anyone else signs in with their Jellyfin
+# password, except Jellyfin administrators, who may do so only from admin_networks.
+[[accounts]]
+person = "alice"
+jellyfin = "alice"
+password = "never"                              # always | local | never (one-time code instead)
+
+[[accounts]]
+person = "bob"
+jellyfin = "bob"
+password = "always"
+
+# Porter's people: they sign in with porter's password, and get a Jellyfin account at the first
+# sign-in. Without this section nothing changes.
+# [people]
+# devices = 10
+# guest_devices = 3                 # who came with an invite; they may not download either
+#
+# [people.groups]                   # group = what a new account of its members sees; several add up
+# jellyfin-1 = ["Films", "Series"]
+# jellyfin-2 = ["Films in Spanish"]

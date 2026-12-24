@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The log and who hears of it, signing out everywhere, leaving, and bugs that came back to be tested.
+
+use std::sync::Mutex;
+
+use axum::routing::post;
+
+use super::*;
+
+/// Keeps what was posted to it: an app that wants to hear of sign-outs, or the owner's notices.
+async fn listener() -> (String, Arc<Mutex<Vec<String>>>) {
+    let got = Arc::new(Mutex::new(Vec::new()));
+    let keep = got.clone();
+    let app = Router::new().route(
+        "/hear",
+        post(move |body: String| async move { keep.lock().unwrap().push(body) }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hear", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await });
+    (url, got)
+}
+
+/// Until something was posted.
+async fn heard(got: &Mutex<Vec<String>>, n: usize) -> Vec<String> {
+    for _ in 0..200 {
+        if got.lock().unwrap().len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    got.lock().unwrap().clone()
+}
+
+/// Everybody who waits or is about to: as the loop at the program's start does.
+async fn tell(p: &Porter) {
+    while crate::tell::next(&p.app).await.unwrap() {}
+    while crate::tell::ring(&p.app).await.unwrap() {}
+    while crate::goodbye::next(&p.app).await.unwrap() {}
+}
+
+/// Somebody who came with an invite.
+async fn guest(p: &Porter) {
+    p.sql(
+        "INSERT INTO invites (id, label, groups, places, ask, by, created, until) VALUES ('i1', 'Film night', 'films', 0, 0, 'c3', 0, 0);
+         INSERT INTO people (id, name, email, email_ok, password, state, invite, created)
+           SELECT 'g1', 'gus', 'gus@example.net', 1, password, 'active', 'i1', 0 FROM people WHERE id = 'a1';
+         INSERT INTO groups VALUES ('g1', 'films')",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn the_log_by_person_and_kind() {
+    let p = porter().await;
+    let mut o = owner(&p).await;
+    let mut ana = p.browser(AWAY);
+    ana.sign_in("ana", "wrong password", "").await;
+    ana.sign_in("ana", "right password", "").await;
+    let all = o.see("/people/log").await.body;
+    assert!(all.contains("signed in with a password") && all.contains("wrong name or password"));
+    let hers = o.see("/people/log?kind=signin&id=a1").await.body;
+    assert!(hers.contains("signed in with a password") && !hers.contains("wrong name or password"));
+    assert!(!hers.contains("<td data-l=\"Who\">admin"), "only hers");
+    p.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 150)
+         INSERT INTO log (at, who, kind, what) SELECT i, 'b2', 'apps', 'thing ' || i || '.' FROM n",
+    )
+    .await;
+    let first = o.see("/people/log?kind=apps").await.body;
+    assert!(first.contains("thing 150.") && first.contains("thing 51.") && !first.contains("thing 50."));
+    let older = first.split("before=").nth(1).unwrap().split('"').next().unwrap();
+    let next = o.see(&format!("/people/log?kind=apps&before={older}")).await.body;
+    assert!(next.contains("thing 50.") && next.contains("thing 1.") && !next.contains("before="));
+}
+
+#[tokio::test]
+async fn the_owner_hears_only_what_needs_them() {
+    let (url, got) = listener().await;
+    let mut cfg = example();
+    cfg.notify_url = Some(url);
+    let p = porter_with(cfg).await;
+    p.browser(AWAY).sign_in("ana", "right password", "").await;
+    p.sql("INSERT INTO log (at, who, kind, what, ring) VALUES (unixepoch(), 'a1', 'people', 'made x, seen by b2', 1)")
+        .await;
+    tell(&p).await;
+    let sent = heard(&got, 1).await;
+    assert!(
+        sent.len() == 1 && sent[0].contains("ana") && sent[0].contains("bob"),
+        "{sent:?}: names, not ids"
+    );
+    // The same again within the hour is one notice.
+    p.app
+        .store
+        .change(|t| {
+            for _ in 0..3 {
+                store::ring(t, 5000, "a1", store::Kind::Refused, "too many wrong passwords", AWAY)?;
+            }
+            let rings: i64 = t.query_row("SELECT count(*) FROM log WHERE ring AND at = 5000", [], |r| r.get(0))?;
+            assert_eq!(rings, 1);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // The owner's own account in a new browser.
+    let count = "SELECT count(*) FROM log WHERE ring AND who = 'c3'";
+    owner(&p).await;
+    let rings: i64 = p
+        .app
+        .store
+        .change(move |t| Ok(t.query_row(count, [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(rings, 1);
+}
+
+#[tokio::test]
+async fn signing_out_everywhere_reaches_the_apps() {
+    let (url, got) = listener().await;
+    let mut cfg = with_apps().await.app.cfg.clone();
+    cfg.openid.as_mut().unwrap().clients[0].logout = Some(url);
+    let p = porter_with(cfg).await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let mut phone = p.browser(AWAY);
+    phone.sign_in("ana", "right password", "").await;
+    let page = b.app("photos", "").await;
+    // Only one account here: nothing to choose.
+    let to = b.see(&page).await.to;
+    let (_, tokens) = p.redeem("photos", &to).await;
+    assert_eq!(p.whose(&tokens).await, "ana");
+    assert!(b.see("/everywhere").await.body.contains("photos"));
+    assert_eq!(b.send("/everywhere", "/everywhere", &[]).await.to, "/signin");
+    assert_eq!(b.see("/me").await.to, "/signin");
+    assert_eq!(phone.see("/me").await.to, "/signin");
+    tell(&p).await;
+    let sent = heard(&got, 1).await;
+    let token = sent[0].strip_prefix("logout_token=").expect("one form field");
+    use base64::Engine;
+    let part = |n: usize| {
+        let raw = token.split('.').nth(n).unwrap();
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(raw).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&raw).unwrap()
+    };
+    let (head, said) = (part(0), part(1));
+    assert_eq!(
+        (&head["typ"], &said["sub"], &said["aud"]),
+        (&"logout+jwt".into(), &"a1".into(), &"photos".into())
+    );
+    assert!(said["events"]["http://schemas.openid.net/event/backchannel-logout"].is_object());
+    assert!(said.get("nonce").is_none(), "forbidden there");
+    assert_eq!(sent.len(), 1, "once");
+}
+
+#[tokio::test]
+async fn an_app_that_is_down_is_told_three_times_at_most() {
+    let mut cfg = with_apps().await.app.cfg.clone();
+    cfg.openid.as_mut().unwrap().clients[0].logout = Some("http://127.0.0.1:9/hear".into());
+    let p = porter_with(cfg).await;
+    p.sql("INSERT INTO goodbyes (person) VALUES ('a1')").await;
+    for left in [1, 1, 0] {
+        p.sql("UPDATE goodbyes SET next = 0").await;
+        assert!(crate::goodbye::next(&p.app).await.unwrap());
+        let q = "SELECT count(*) FROM goodbyes";
+        let n: i64 = p
+            .app
+            .store
+            .change(move |t| Ok(t.query_row(q, [], |r| r.get(0))?))
+            .await
+            .unwrap();
+        assert_eq!(n, left);
+    }
+}
+
+#[tokio::test]
+async fn an_app_that_heard_is_not_told_again_because_another_is_down() {
+    let (url, got) = listener().await;
+    let mut cfg = with_apps().await.app.cfg.clone();
+    let clients = &mut cfg.openid.as_mut().unwrap().clients;
+    clients[0].logout = Some(url);
+    clients[1].logout = Some("http://127.0.0.1:9/hear".into());
+    let p = porter_with(cfg).await;
+    p.sql("INSERT INTO goodbyes (person) VALUES ('a1')").await;
+    for _ in 0..3 {
+        assert!(crate::goodbye::next(&p.app).await.unwrap());
+        p.sql("UPDATE goodbyes SET next = 0").await;
+    }
+    assert!(!crate::goodbye::next(&p.app).await.unwrap(), "three times");
+    assert_eq!(got.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_notice_waits_until_the_notifier_takes_it() {
+    let mut cfg = porter().await.app.cfg.clone();
+    cfg.notify_url = Some("http://127.0.0.1:9/hear".into());
+    let p = porter_with(cfg).await;
+    p.sql(
+        "INSERT INTO log (at, who, kind, what, ring)
+         VALUES (unixepoch(), 'a1', 'people', 'waits', 1), (unixepoch() - 7200, 'a1', 'people', 'old news', 1)",
+    )
+    .await;
+    while crate::tell::next(&p.app).await.unwrap() {}
+    for _ in 0..2 {
+        assert!(crate::tell::ring(&p.app).await.is_err(), "still there");
+    }
+    p.sql("UPDATE log SET told = 2 WHERE what = 'waits'").await;
+    assert!(!crate::tell::ring(&p.app).await.unwrap(), "nobody needs old news");
+}
+
+#[tokio::test]
+async fn a_cookie_does_not_last_for_a_session_that_is_over() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    p.sql("UPDATE sessions SET kept = 1, until = 5").await;
+    let last = p.app.store.change(|t| {
+        let lasts = signin::session::Lasts {
+            whole: 1000,
+            idle: 1000,
+            kept: false,
+        };
+        let browser: String = t.query_row("SELECT id FROM browsers", [], |r| r.get(0))?;
+        t.execute(
+            "UPDATE browsers SET main = ?1 WHERE id = ?2",
+            store::params![store::hash("m"), browser],
+        )?;
+        Ok(signin::session::begin(t, Some("m"), "b2", false, lasts, "", 10)?.until)
+    });
+    assert_eq!(last.await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn leaving_is_for_guests_and_final() {
+    let p = porter().await;
+    guest(&p).await;
+    let mut ana = p.browser(AWAY);
+    ana.sign_in("ana", "right password", "").await;
+    assert!(!ana.see("/me").await.body.contains("/leave"));
+    assert_eq!(ana.see("/leave").await.to, "/me", "in the configuration, not here");
+    ana.send("/me", "/leave", &[]).await;
+    assert_eq!(ana.see("/me").await.status, 200);
+    let mut gus = p.browser(AWAY);
+    gus.sign_in("gus", "right password", "").await;
+    assert!(gus.see("/me").await.body.contains("/leave"));
+    p.sql("UPDATE sessions SET first_at = first_at - 86400").await;
+    assert_eq!(gus.see("/leave").await.to, "/again?rd=/leave", "proved again first");
+    p.sql("UPDATE sessions SET first_at = first_at + 86400").await;
+    let g = gus.send("/leave", "/leave", &[]).await;
+    assert!(g.status == 200 && g.body.contains("Your account is deleted"));
+    assert_eq!(gus.see("/me").await.to, "/signin");
+    assert_eq!(gus.sign_in("gus", "right password", "").await.status, 403);
+    let q = "SELECT (SELECT count(*) FROM people WHERE email = 'gus@example.net') + (SELECT count(*) FROM groups WHERE person = 'g1')";
+    let left: i64 = p
+        .app
+        .store
+        .change(move |t| Ok(t.query_row(q, [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+    let log = owner(&p).await.see("/people/log?kind=people").await.body;
+    assert!(log.contains("deleted their own account"));
+}
+
+#[tokio::test]
+async fn health_says_whether_it_works() {
+    let p = porter().await;
+    let g = p.browser(AWAY).see("/health").await;
+    assert_eq!((g.status.as_u16(), &g.body[..]), (200, "ok"));
+}
+
+// ── bugs that must not come back ────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_change_begun_before_everything_ended_does_not_win() {
+    let p = porter().await;
+    let mut thief = p.browser(AWAY);
+    thief.sign_in("ana", "right password", "").await;
+    let q = "SELECT id FROM sessions WHERE person = 'a1'";
+    let session: String = p
+        .app
+        .store
+        .change(move |t| Ok(t.query_row(q, [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    let act = crate::act::Act {
+        app: p.app.clone(),
+        who: "a1".into(),
+        session,
+        place: AWAY.into(),
+        now: crate::app::now(),
+        lang: web::Lang::En,
+    };
+    p.sql("DELETE FROM sessions").await;
+    let done = p.app.store.change(move |t| act.still(t)).await;
+    assert!(done.unwrap_err().is::<crate::act::Ended>());
+}
+
+/// Set once, saved again as it stands: the same day. Over since midnight: a save does not bring them back.
+#[tokio::test]
+async fn an_end_date_stays_where_it_is() {
+    let p = porter().await;
+    guest(&p).await;
+    let mut o = owner(&p).await;
+    let one = "/people/one?id=g1";
+    let until = "SELECT until FROM people WHERE id = 'g1'";
+    let read = || async {
+        p.app
+            .store
+            .change(move |t| Ok(t.query_row(until, [], |r| r.get::<_, i64>(0))?))
+            .await
+            .unwrap()
+    };
+    let day = web::people::iso(crate::app::now() + 400 * store::DAY);
+    let form = [("id", "g1"), ("gives:films", "1"), ("until", &day[..])];
+    o.send(one, "/people/opens", &form).await;
+    let first = read().await;
+    let page = o.see(one).await.body;
+    assert!(page.contains(&format!("value=\"{day}\"")), "the day that was chosen");
+    o.send(one, "/people/opens", &form).await;
+    assert_eq!(read().await, first);
+}
+
+#[tokio::test]
+async fn an_expired_token_takes_no_place() {
+    let p = porter().await;
+    p.sql(
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
+         INSERT INTO tokens SELECT 't' || i, CAST(i AS BLOB), 'a1', 'x', 'photos.example.org', '', 0, 0, 0, 0, 0, 5, NULL FROM n",
+    )
+    .await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let form = [("name", "Phone"), ("hosts", "photos.example.org"), ("days", "30")];
+    assert!(b.send("/tokens/new", "/tokens/new", &form).await.body.contains("lk_"));
+}
+
+/// Two accounts in one browser: both stay known in it, and each keeps its own end.
+#[tokio::test]
+async fn one_browser_two_accounts() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let form = [("name", "bob"), ("password", "right password")];
+    let g = b.send("/signin", "/signin", &form).await;
+    let main = g.set.iter().find(|c| c.starts_with(MAIN)).unwrap();
+    assert!(main.contains("Max-Age="), "ana asked to be kept: {main}");
+    let before = p.letters().await.len();
+    b.sign_in("ana", "right password", "").await;
+    assert_eq!(p.letters().await.len(), before, "this browser is not new to ana");
+}
+
+/// nginx cannot encode it: the site's own `&` and `rd` belong to the address.
+#[tokio::test]
+async fn a_refused_address_is_taken_whole() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("bob", "right password", "").await;
+    let g = b.see("/refused?rd=https://photos.example.org/a?x=1&y=2&rd=3").await;
+    assert_eq!(g.status, 403);
+    assert!(
+        g.body.contains(&encode("https://photos.example.org/a?x=1&y=2&rd=3")),
+        "{}",
+        g.body
+    );
+}
+
+#[tokio::test]
+async fn a_path_with_letters_as_they_are() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let r = Request::builder()
+        .uri("/api/authz/auth-request")
+        .header("x-real-ip", AWAY)
+        .header("x-original-url", "https://photos.example.org/Música/x".as_bytes())
+        .header("x-original-method", "GET")
+        .header("cookie", format!("{SITE}={}", b.jar[SITE]));
+    assert_eq!(p.send(r, String::new()).await.status, 200);
+}

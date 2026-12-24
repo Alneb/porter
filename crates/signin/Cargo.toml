@@ -1,0 +1,34 @@
+[package]
+name = "signin"
+description = "Passwords, keys, codes, links and sessions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+argon2.workspace = true
+hex.workspace = true
+hmac.workspace = true
+serde_cbor_2.workspace = true
+serde_json.workspace = true
+sha1.workspace = true
+store.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+url.workspace = true
+uuid.workspace = true
+webauthn-rs.workspace = true
+webauthn-rs-core.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+base64.workspace = true
+p256.workspace = true
+sha2.workspace = true
+
+[lints]
+workspace = true

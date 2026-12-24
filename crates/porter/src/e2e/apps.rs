@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Apps: with a token, through OpenID Connect, by themselves, and porter's own helpers.
+
+use super::*;
+
+#[tokio::test]
+async fn an_app_with_a_token() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    assert_eq!(
+        b.see("/tokens/new").await.to,
+        "/second?rd=https%3A//auth.example.org/tokens",
+        "a token stands for both factors"
+    );
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let form = |host: &'static str| {
+        vec![
+            ("name", "Phone"),
+            ("hosts", host),
+            ("paths", "/dav/"),
+            ("days", "30"),
+            ("read_only", "1"),
+        ]
+    };
+    let g = b.send("/tokens/new", "/tokens/new", &form("router.example.org")).await;
+    assert!(g.status == 403 && !g.body.contains("lk_"), "not a site ana may open");
+    let made = b
+        .send("/tokens/new", "/tokens/new", &form("photos.example.org"))
+        .await
+        .body;
+    let token = made[made.find("lk_").unwrap()..].split('"').next().unwrap().to_string();
+    assert!(!b.see("/tokens").await.body.contains(&token));
+
+    let ask = |url: &'static str, method: &'static str| {
+        let r = Request::builder()
+            .uri("/tokens/_/verify")
+            .header("x-real-ip", AWAY)
+            .header("x-latchkey-token", &token);
+        p.send(
+            r.header("x-original-url", url).header("x-original-method", method),
+            String::new(),
+        )
+    };
+    let good = "https://photos.example.org/dav/a?x=1";
+    let g = ask(good, "GET").await;
+    assert_eq!((g.status.as_u16(), &g.who[..]), (204, ""), "in, without saying who");
+    assert_eq!(ask(good, "DELETE").await.status, 403);
+    assert_eq!(
+        ask("https://photos.example.org/dav/a?_method=DELETE", "GET")
+            .await
+            .status,
+        403
+    );
+    assert_eq!(ask("https://photos.example.org/", "GET").await.status, 403);
+    assert_eq!(ask("https://photos.example.org/dav/%2e%2e/", "GET").await.status, 403);
+    assert_eq!(ask("https://open.example.org/dav/", "GET").await.status, 403);
+    p.sql("DELETE FROM groups WHERE person = 'a1'").await;
+    assert_eq!(ask(good, "GET").await.status, 403, "no more than ana may now");
+    p.sql("UPDATE people SET state = 'paused' WHERE id = 'a1'").await;
+    assert_eq!(ask(good, "GET").await.status, 401);
+}
+
+#[tokio::test]
+async fn an_app_from_the_start() {
+    let p = with_apps().await;
+    let mut b = p.browser(AWAY);
+    let page = b.app("photos", "").await;
+    let signin = b.see(&page).await.to;
+    assert!(signin.starts_with("/signin?rd="), "{signin}");
+    let rd = value(&b.see(&signin).await.body, "rd");
+    let back = b.sign_in("ana", "right password", &rd).await.to;
+    assert_eq!(back, format!("{ORIGIN}{page}"));
+    // One account: nothing to choose.
+    let to = b.see(&page).await.to;
+    assert!(
+        to.starts_with(&format!("{BACK}?code=")) && to.contains("&state=st&iss=https%3A%2F%2Fauth.example.org"),
+        "{to}"
+    );
+    let (status, got) = p.redeem("photos", &to).await;
+    assert_eq!(status, 200);
+    assert_eq!(p.whose(&got).await, "ana");
+    assert_eq!(p.redeem("photos", &to).await.0, 400, "twice");
+
+    for bad in ["&redirect_uri=https%3A%2F%2Fevil.net", "&client_id=photos"] {
+        assert_eq!(b.see(&wish("photos", bad)).await.status, 400);
+    }
+    let g = b.see(&wish("nobody", "")).await;
+    assert_eq!(
+        (g.status.as_u16(), &g.to[..]),
+        (400, ""),
+        "an unknown app: sent nowhere"
+    );
+    assert_eq!(b.see("/app?ask=AAAA").await.status, 400);
+    let again = b.app("photos", "&prompt=select_account").await;
+    assert!(b.see(&again).await.body.contains("Used last time"));
+    // One second later the proof is older than the request.
+    p.sql("UPDATE sessions SET first_at = first_at - 1").await;
+    let login = b.app("photos", "&prompt=login").await;
+    assert!(b.see(&login).await.to.starts_with("/signin?rd="));
+}
+
+#[tokio::test]
+async fn the_account_an_app_gets_is_the_one_picked() {
+    let p = with_apps().await;
+    let mut b = p.browser(HOME);
+    b.sign_in("bob", "right password", "").await;
+    b.sign_in("ana", "right password", "").await;
+    b.sign_in("admin", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let page = b.app("photos", "").await;
+    let shown = b.see(&page).await.body;
+    assert!(shown.contains("<strong>photos</strong>") && shown.contains("May not open it"));
+    let g = b.pick(&page, "ana", &[]).await;
+    let (_, got) = p.redeem("photos", &g.to).await;
+    assert_eq!(p.whose(&got).await, "ana");
+    assert!(
+        b.see("/me").await.body.contains("admin"),
+        "the one in use elsewhere stays"
+    );
+    let quiet = b.see(&wish("photos", "&prompt=none")).await.to;
+    let (_, got) = p.redeem("photos", &quiet).await;
+    assert_eq!(p.whose(&got).await, "ana", "renewing quietly: the same as last time");
+
+    // Bob may not; an account of another browser is not there at all.
+    let bob = "SELECT id FROM sessions WHERE person = 'b2'";
+    let bob = p
+        .app
+        .store
+        .change(move |t| Ok(t.query_row(bob, [], |r| r.get::<_, String>(0))?))
+        .await
+        .unwrap();
+    assert_eq!(b.pick_id(&page, &bob, &[]).await.status, 403);
+    let mut other = p.browser(AWAY);
+    other.sign_in("ana", "right password", "").await;
+    let ana = "SELECT id FROM sessions WHERE person = 'a1' ORDER BY rowid LIMIT 1";
+    let ana = p
+        .app
+        .store
+        .change(move |t| Ok(t.query_row(ana, [], |r| r.get::<_, String>(0))?))
+        .await
+        .unwrap();
+    let theirs = other.app("photos", "").await;
+    assert_eq!(other.pick_id(&theirs, &ana, &[]).await.status, 400);
+
+    // Paused: no quiet renewal, and the app's tokens are dead.
+    p.sql("UPDATE people SET state = 'paused' WHERE id = 'a1'").await;
+    assert!(b.see(&wish("photos", "&prompt=none")).await.to.contains("error="));
+    let r = Request::builder().uri("/api/oidc/userinfo").header(
+        "authorization",
+        format!("Bearer {}", got["access_token"].as_str().unwrap()),
+    );
+    assert_eq!(p.send(r, String::new()).await.status, 401);
+}
+
+#[tokio::test]
+async fn what_an_account_must_still_prove() {
+    let p = with_apps().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("admin", "right password", "").await;
+    b.sign_in("ana", "right password", "").await;
+    let quiet = b.see(&wish("books", "&prompt=none")).await.to;
+    assert!(quiet.contains("error="), "{quiet}");
+    let page = b.app("books", "").await;
+    let g = b.pick(&page, "ana", &[]).await;
+    assert!(
+        g.status == 200 && g.to.is_empty() && g.body.contains("no key or codes yet") && !g.body.contains("code="),
+        "this app wants both"
+    );
+    // An app on the phone: a page between, never a form that leads there.
+    let to = b
+        .see(&wish("photos", "").replace(&encode(BACK), &encode(PHONE)))
+        .await
+        .to;
+    let g = b.pick(&to, "ana", &[]).await;
+    assert_eq!((g.status.as_u16(), &g.to[..]), (200, ""));
+    assert!(g.body.contains(&format!("href=\"{PHONE}?code=")));
+    // Admin is not in use and always asks for a key.
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let page = b.app("photos", "").await;
+    let g = b.pick(&page, "admin", &[("pin", "123456"), ("code", "123456")]).await;
+    assert!(
+        g.status == 200 && !g.body.contains("?code=") && g.body.contains("security key"),
+        "{}",
+        g.body
+    );
+}
+
+/// The calls of an Android app with its own screens, in its order.
+#[tokio::test]
+async fn an_app_that_signs_in_by_itself() {
+    use serde_json::{Value, json};
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    // It takes everything before the question mark for porter's address.
+    let found = b.open(PHOTOS).await.to;
+    assert_eq!(found.split('?').next().unwrap().trim_end_matches('/'), ORIGIN);
+    let (s, state) = b.call("GET", "/api/state", Value::Null).await;
+    assert_eq!(
+        (s, &state["status"], &state["data"]["authentication_level"]),
+        (200, &json!("OK"), &json!(0))
+    );
+    assert!(b.call("GET", "/api/firstfactor/passkey", Value::Null).await.1["data"]["publicKey"]["rpId"].is_string());
+
+    let with = |name: &str, password: &str, to: &str| json!({"username": name, "password": password, "keepMeLoggedIn": true, "requestMethod": "GET", "targetURL": to});
+    let (s, no) = b.call("POST", "/api/firstfactor", with("ana", "wrong", PHOTOS)).await;
+    assert_eq!((s, &no["status"]), (401, &json!("KO")));
+    assert_eq!(
+        b.call("POST", "/api/firstfactor", with("nobody", "wrong", PHOTOS))
+            .await,
+        (s, no)
+    );
+    let (s, yes) = b
+        .call("POST", "/api/firstfactor", with("ana", "right password", PHOTOS))
+        .await;
+    assert_eq!((s, &yes["data"]["redirect"]), (200, &json!(PHOTOS)));
+    let g = b.open(PHOTOS).await;
+    assert_eq!((g.status.as_u16(), &g.who[..]), (200, "ana"));
+    let (_, elsewhere) = b
+        .call(
+            "POST",
+            "/api/firstfactor",
+            with("ana", "right password", "https://evil.example.com/"),
+        )
+        .await;
+    assert!(elsewhere["data"]["redirect"].is_null());
+
+    // Two factors: no way on until the second.
+    let sealed = p.app.seal.close(b"12345678901234567890", "codes:secret:c3").unwrap();
+    let put = move |t: &store::Transaction| Ok(t.execute("INSERT INTO codes VALUES ('c3', ?1, 0, 0)", [sealed])?);
+    p.app.store.change(put).await.unwrap();
+    let mut b = p.browser(AWAY);
+    let (s, half) = b
+        .call("POST", "/api/firstfactor", with("admin", "right password", ROUTER))
+        .await;
+    assert_eq!((s, half), (200, json!({"status": "OK"})));
+    assert_eq!(b.open(ROUTER).await.status, 401);
+    let level = b.call("GET", "/api/state", Value::Null).await.1["data"].clone();
+    assert_eq!(
+        (&level["authentication_level"], &level["factor_knowledge"]),
+        (&json!(1), &json!(true))
+    );
+    let who = b.call("POST", "/api/user/info", json!({})).await.1["data"].clone();
+    assert_eq!(
+        (&who["has_totp"], &who["has_webauthn"], &who["method"]),
+        (&json!(true), &json!(false), &json!("totp"))
+    );
+    let code = |c: &str| json!({"token": c, "targetURL": ROUTER});
+    assert_eq!(b.call("POST", "/api/secondfactor/totp", code("nonsense")).await.0, 401);
+    let right = signin::code::now_for_tests(b"12345678901234567890", crate::app::now());
+    let (s, yes) = b.call("POST", "/api/secondfactor/totp", code(&right)).await;
+    assert_eq!((s, &yes["data"]["redirect"]), (200, &json!(ROUTER)));
+    assert_eq!(b.open(ROUTER).await.status, 200);
+    assert_eq!(b.call("POST", "/api/logout", json!({})).await.0, 200);
+    assert_eq!(b.open(ROUTER).await.status, 401);
+    assert_eq!(
+        b.call("POST", "/api/user/info", json!({})).await.0,
+        403,
+        "nothing about anybody without signing in"
+    );
+}
+
+#[tokio::test]
+async fn no_page_of_another_site_makes_those_calls() {
+    use serde_json::json;
+    let p = porter().await;
+    let body = json!({"username": "ana", "password": "right password", "targetURL": PHOTOS});
+    let json = ("content-type", "application/json");
+    for headers in [
+        vec![("content-type", "text/plain")],
+        vec![("content-type", "application/x-www-form-urlencoded")],
+        vec![],
+        vec![json, ("origin", "https://photos.example.org")],
+        vec![json, ("origin", "null")],
+        vec![json, ("sec-fetch-site", "same-site")],
+        vec![json, ("sec-fetch-site", "cross-site")],
+    ] {
+        let mut b = p.browser(AWAY);
+        assert_eq!(
+            b.call_as("POST", "/api/firstfactor", body.clone(), &headers).await.0,
+            403,
+            "{headers:?}"
+        );
+        assert!(!b.jar.contains_key(MAIN));
+    }
+    let mut b = p.browser(AWAY);
+    for i in 0..21 {
+        let wrong = json!({"username": format!("x{i}"), "password": "guess"});
+        b.call("POST", "/api/firstfactor", wrong).await;
+    }
+    assert_eq!(
+        b.call("POST", "/api/firstfactor", body).await.0,
+        429,
+        "the same limit as the page's"
+    );
+}
+
+#[tokio::test]
+async fn what_a_helper_may_ask() {
+    use serde_json::{Value, json};
+    let p = porter().await;
+    p.sql("UPDATE people SET state = 'paused' WHERE name = 'bob'; UPDATE people SET email_ok = 1")
+        .await;
+    const KEY: &str = "0123456789abcdef0123456789abcdef";
+    let inside = crate::inside::router(p.app.clone(), KEY.into(), vec!["user".into(), "other".into()]);
+    let ask = |key: &'static str, what: &'static str, body: Value| {
+        let inside = inside.clone();
+        async move {
+            let r = Request::post(format!("/inside/{what}")).header("x-porter-key", key);
+            let r = inside
+                .oneshot(r.body(Body::from(body.to_string())).unwrap())
+                .await
+                .unwrap();
+            let status = r.status().as_u16();
+            let body = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            (status, serde_json::from_slice::<Value>(&body).unwrap_or_default())
+        }
+    };
+    let try_it = |name: &str, password: &str| json!({"name": name, "password": password, "ip": AWAY});
+    for key in ["", "0123456789abcdef0123456789abcdee"] {
+        assert_eq!(ask(key, "people", json!({})).await.0, 403);
+        assert_eq!(ask(key, "password", try_it("ana", "right password")).await.0, 403);
+    }
+    let (_, all) = ask(KEY, "people", json!({})).await;
+    let bob = all.as_array().unwrap().iter().find(|p| p["name"] == "bob").unwrap();
+    assert_eq!(bob["active"], false);
+    assert!(
+        !all.to_string().contains("argon2") && !all.to_string().contains('@'),
+        "names and groups only"
+    );
+    assert_eq!(
+        ask(KEY, "password", try_it("Ana", "right password")).await,
+        (200, json!(true))
+    );
+    assert_eq!(ask(KEY, "password", try_it("ana", "wrong")).await, (200, json!(false)));
+    assert_eq!(
+        ask(KEY, "password", try_it("nobody", "wrong")).await,
+        (200, json!(false))
+    );
+
+    assert!(
+        all.as_array().unwrap().iter().all(|p| p["name"] != "admin"),
+        "not theirs"
+    );
+    assert_eq!(
+        ask(KEY, "password", try_it("admin", "right password")).await,
+        (200, json!(false))
+    );
+
+    let before = p.letters().await.len();
+    ask(KEY, "new-device", json!({"name": "ana", "ip": AWAY})).await;
+    assert_eq!(p.letters().await.len(), before + 1);
+    // Guessing through a helper stops where it stops on the page.
+    for _ in 0..25 {
+        ask(KEY, "password", try_it("ana", "guess")).await;
+    }
+    assert_eq!(ask(KEY, "password", try_it("ana", "right password")).await.1, false);
+    assert_eq!(p.browser(AWAY).sign_in("ana", "right password", "").await.status, 429);
+}

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! Tells the owner when the gate keeps out somebody who probably belongs here, before they have to complain.
+//! Strangers are the log's business (`report`): a phone that rings for every scanner is soon ignored.
+
+use std::net::IpAddr;
+
+use crate::brake::Brake;
+use crate::creds::Device;
+use crate::notify::Notifier;
+use crate::state::Whose;
+
+/// The same trouble is told once a day…
+const AGAIN: i64 = 24 * 3600;
+/// …and never more than this in an hour, whatever happens.
+const AN_HOUR: u32 = 6;
+
+pub struct Alerts {
+    to: Option<Notifier>,
+    told: Brake<String>,
+    hour: Brake<()>,
+}
+
+impl Alerts {
+    pub fn new(to: Option<Notifier>) -> Self {
+        Alerts {
+            to,
+            told: Brake::new(1, AGAIN),
+            hour: Brake::new(AN_HOUR, 3600),
+        }
+    }
+
+    /// A request or a sign-in was really refused (not only watched).
+    pub fn refused(&self, whose: &Whose, d: &Device, ip: IpAddr, why: &str, now: i64) {
+        if let Some((title, body)) = self.words(whose, d, ip, why, now)
+            && let Some(to) = &self.to
+        {
+            to.send(&title, &body);
+        }
+    }
+
+    fn words(&self, whose: &Whose, d: &Device, ip: IpAddr, why: &str, now: i64) -> Option<(String, String)> {
+        // What the refused one says of itself never makes a new key: it could be new every time.
+        let one = match whose {
+            Whose::Device(u) => format!("{u} {}", d.id),
+            Whose::Home(u) => u.clone(),
+        };
+        // The day is only spent on what is really told.
+        if !self.hour.take((), now) {
+            return None;
+        }
+        if !self.told.take(format!("{one} {why}"), now) {
+            self.hour.give_back(&());
+            return None;
+        }
+        let device = match (plain(&d.device), plain(&d.client)) {
+            (d, c) if d.is_empty() && c.is_empty() => "A device".to_string(),
+            (d, c) if d.is_empty() || d == c => c,
+            (d, c) if c.is_empty() => d,
+            (d, c) => format!("{d} ({c})"),
+        };
+        let (title, who) = match whose {
+            Whose::Device(u) => (
+                format!("Jellyfin refused {}", plain(u)),
+                format!("{device} is a device of {}", plain(u)),
+            ),
+            Whose::Home(u) => (
+                format!("Jellyfin refused a device near {}", plain(u)),
+                format!("{device} is where {} is signed in", plain(u)),
+            ),
+        };
+        Some((
+            title,
+            format!("{who}. Why: {why}. From {ip}. Signing in again there is usually enough."),
+        ))
+    }
+}
+
+/// The client's own words in a message: short, one line, and nothing a phone could take for a link.
+fn plain(s: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '-';
+    let s: String = s.chars().take(40).map(|c| if word(c) { c } else { ' ' }).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7));
+
+    fn tv(id: &str) -> Device {
+        Device {
+            client: "Android TV".into(),
+            device: "Living room".into(),
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn it_tells_who_and_why_once_a_day() {
+        let a = Alerts::new(None);
+        let bob = Whose::Device("bob".into());
+        let (title, body) = a.words(&bob, &tv("1"), IP, "unknown token", 0).unwrap();
+        assert_eq!(title, "Jellyfin refused bob");
+        assert!(
+            body.contains("Living room (Android TV)") && body.contains("unknown token"),
+            "{body}"
+        );
+        assert!(a.words(&bob, &tv("1"), IP, "unknown token", AGAIN - 1).is_none());
+        assert!(a.words(&bob, &tv("1"), IP, "unknown token", AGAIN).is_some());
+    }
+
+    #[test]
+    fn a_flood_rings_a_few_times_and_hides_nobody() {
+        let a = Alerts::new(None);
+        let tell = |user: &str, id: &str, now| {
+            a.words(&Whose::Home(user.into()), &tv(id), IP, "unknown token", now)
+                .is_some()
+        };
+        // Another device id each time is still the same home.
+        assert_eq!((0..100).filter(|n| tell("bob", &n.to_string(), 0)).count(), 1);
+        let rang = (0..100).filter(|n| tell(&format!("u{n}"), "1", 0)).count();
+        assert_eq!(rang, AN_HOUR as usize - 1);
+        // Whoever came when the hour was full is told of later.
+        assert!(!tell("ana", "1", 1));
+        assert!(tell("ana", "1", 3600));
+    }
+
+    #[test]
+    fn a_device_cannot_write_links_or_lines() {
+        let a = Alerts::new(None);
+        let d = Device {
+            device: "x\nhttps://evil.example/x [tap](y)".into(),
+            id: "z".into(),
+            ..Default::default()
+        };
+        let (_, body) = a.words(&Whose::Home("bob".into()), &d, IP, "no token", 0).unwrap();
+        assert!(
+            !body.contains('\n') && !body.contains("evil.example") && !body.contains('/') && !body.contains('['),
+            "{body}"
+        );
+    }
+}
