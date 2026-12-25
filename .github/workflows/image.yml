@@ -1,0 +1,62 @@
+# The container image, built after `ci` passes on main and pushed to ghcr.io/<owner>/porter as
+# :sha-<7-char rev> (what a deployment pins) and :latest. A failed or skipped `ci` run publishes nothing.
+# A package's visibility is set once, by hand, in its settings on GitHub.
+name: image
+
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: image
+  cancel-in-progress: false
+
+jobs:
+  image:
+    # Only our own pushes: `ci` also runs for a fork's pull request, whose branch may be called main.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: tags
+        id: t
+        run: |
+          rev=$(git rev-parse --short=7 HEAD)
+          img=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/porter
+          echo "tags=$img:sha-$rev,$img:latest" >> "$GITHUB_OUTPUT"
+          echo "rev=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "image: $img:sha-$rev"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.t.outputs.tags }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.t.outputs.rev }}
+            org.opencontainers.image.licenses=AGPL-3.0-or-later
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
