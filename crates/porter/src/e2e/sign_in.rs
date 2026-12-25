@@ -356,7 +356,7 @@ async fn a_lost_phone() {
     );
     let mut b = p.browser(AWAY);
     b.sign_in("ana", "right password", "").await;
-    assert!(p.letters().await[0].subject.contains("browser not seen before"));
+    assert!(p.letters().await[0].text.contains("browser not seen before"));
     b.send("/lost", "/lost", &[]).await;
     let sent = p.letters().await;
     let link = link_in(&sent[1].text, "recover");

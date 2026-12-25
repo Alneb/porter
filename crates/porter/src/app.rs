@@ -52,6 +52,14 @@ pub struct App {
 pub type Shared = Arc<App>;
 
 impl App {
+    /// What the mails say of where they come from.
+    pub fn site(&self) -> crate::letters::Site<'_> {
+        crate::letters::Site {
+            domain: &self.cfg.domain,
+            origin: &self.cfg.origin,
+        }
+    }
+
     pub fn open(cfg: Config) -> Result<Shared> {
         let store = Store::open(&cfg.database)?;
         Self::read(cfg, store)

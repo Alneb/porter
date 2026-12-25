@@ -169,7 +169,8 @@ pub async fn forgot(v: Visit, Form(f): Form<Sent>) -> Answered {
             match (whose, code.flatten()) {
                 (Some((id, to)), Some(code)) => {
                     let link = address(&act.app, Purpose::NewPassword, code.expose());
-                    act.mail_address(t, Purpose::NewPassword, &link, &to)?;
+                    let who = people::get(t, &id)?.map(|p| p.name).unwrap_or_default();
+                    act.mail_address(t, Purpose::NewPassword, &who, &link, &to)?;
                     act.who = id;
                     act.note(t, Kind::Ways, "asked for a new password")
                 }

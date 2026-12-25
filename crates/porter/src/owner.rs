@@ -606,7 +606,13 @@ async fn send_link(v: Visit, f: Sent, p: Purpose, what: (&str, &str)) -> Answere
         act.note(t, Kind::Ways, &format!("made a link for {}: {p:?}", who.id))?;
         let link = new_link(t, &act.app, p, &who.id, "", act.now)?;
         let email = who.email.filter(|_| who.email_ok);
-        deliver(&act, t, email, letters::with_link(p, act.lang, &link), link)
+        deliver(
+            &act,
+            t,
+            email,
+            letters::with_link(p, act.lang, &who.name, act.app.site(), &link),
+            link,
+        )
     };
     let link = a.store.change(work).await?;
     show(&v, link, what, &page_of(&f))
@@ -707,7 +713,8 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         };
         let code = invite::make(t, act.by(), &new, &may, act.now)?;
         let link = address(app, Purpose::Invite, code.expose());
-        let letter = letters::invite(act.lang, &by, &link);
+        let days = (new.until - act.now) / DAY;
+        let letter = letters::invite(act.lang, &by, Some(days), app.site(), &link);
         deliver(&act, t, email.map(String::from), letter, link)
     };
     match a.store.change(work).await {
@@ -739,7 +746,12 @@ pub async fn invite_link(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         let link = address(&act.app, Purpose::Invite, code.expose());
         let Some(to) = i.email else { return Ok(Some(link)) };
         // Sent by mail: again there only, or the address would prove nothing.
-        act.mail(t, &to, letters::invite(act.lang, &by, &link))?;
+        let days = (i.until - act.now + DAY - 1) / DAY;
+        act.mail(
+            t,
+            &to,
+            letters::invite(act.lang, &by, Some(days), act.app.site(), &link),
+        )?;
         Ok(None)
     };
     match a.store.change(work).await {

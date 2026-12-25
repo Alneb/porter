@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use lettre::message::Mailbox;
+use lettre::message::{Mailbox, MultiPart, header::ContentType};
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,9 @@ pub struct Sealed {
     pub to: String,
     pub subject: String,
     pub text: String,
+    /// Not in those that waited while porter was updated.
+    #[serde(default)]
+    pub html: String,
 }
 
 const PLACE: &str = "mail:body";
@@ -32,6 +35,7 @@ pub fn queue(t: &Transaction, seal: &Seal, to: &str, l: Letter, now: i64) -> Res
         to: to.into(),
         subject: l.subject,
         text: l.text,
+        html: l.html,
     };
     let body = seal.close(&serde_json::to_vec(&l)?, PLACE)?;
     t.execute("INSERT INTO mail (body, next) VALUES (?1, ?2)", params![body, now])?;
@@ -74,20 +78,28 @@ pub fn smtp(c: &Mail) -> Result<(Smtp, Mailbox)> {
     Ok((s, c.from.parse().context("mail.from")?))
 }
 
-async fn send(s: &(Smtp, Mailbox), l: Sealed) -> Result<()> {
+fn message(from: &Mailbox, l: Sealed) -> Result<Message> {
     let m = Message::builder()
-        .from(s.1.clone())
+        .from(from.clone())
         .to(l.to.parse()?)
-        .subject(l.subject)
-        .header(lettre::message::header::ContentType::TEXT_PLAIN)
-        .body(l.text)?;
-    s.0.send(m).await?;
+        .subject(l.subject);
+    Ok(if l.html.is_empty() {
+        m.header(ContentType::TEXT_PLAIN).body(l.text)?
+    } else {
+        m.multipart(MultiPart::alternative_plain_html(l.text, l.html))?
+    })
+}
+
+async fn send(s: &(Smtp, Mailbox), l: Sealed) -> Result<()> {
+    s.0.send(message(&s.1, l)?).await?;
     Ok(())
 }
 
 pub async fn run(app: Arc<App>) -> Result<()> {
     let Some(c) = &app.cfg.mail else { return Ok(()) };
-    let smtp = smtp(c)?;
+    let mut smtp = smtp(c)?;
+    // Beside the bare address a mailbox shows no name at all.
+    smtp.1.name.get_or_insert_with(|| app.cfg.domain.clone());
     loop {
         match next(&app, &smtp).await {
             Ok(true) => continue,
@@ -139,6 +151,23 @@ pub fn all(t: &Transaction, seal: &Seal) -> Result<Vec<Sealed>> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_page_goes_with_its_text_and_an_old_one_goes_alone() {
+        let from = "example.org <noreply@example.org>".parse().unwrap();
+        let of = |body: &str| {
+            let l = serde_json::from_str(body).unwrap();
+            String::from_utf8(message(&from, l).unwrap().formatted()).unwrap()
+        };
+        let old = of(r#"{"to": "ana@example.org", "subject": "s", "text": "words"}"#);
+        assert!(old.contains("text/plain") && !old.contains("text/html"), "{old}");
+        let new = of(r#"{"to": "ana@example.org", "subject": "s", "text": "words", "html": "<p>words</p>"}"#);
+        let (plain, page) = (new.find("text/plain").unwrap(), new.find("text/html").unwrap());
+        assert!(
+            plain < page && new.contains("multipart/alternative"),
+            "the last is the one that is shown"
+        );
+    }
+
     #[tokio::test]
     async fn waits_longer_each_time_and_is_sealed() {
         let s = store::Store::memory().unwrap();
@@ -147,6 +176,7 @@ mod tests {
             let l = Letter {
                 subject: "s".into(),
                 text: "the link".into(),
+                html: String::new(),
             };
             queue(t, &seal, "ana@example.org", l, 100)?;
             let raw: Vec<u8> = t.query_row("SELECT body FROM mail", [], |r| r.get(0))?;

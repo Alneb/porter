@@ -353,8 +353,8 @@ async fn names_email_and_codes() {
     let link = link_in(&sent[before + 1].text, "confirm");
     let code = link.split('=').nth(1).unwrap().to_string();
     // Whoever has that address may not be ana: the mail and the page say whose account asks.
-    let asks = format!("The account \"ana\" at {ORIGIN}");
-    assert!(sent[before + 1].text.starts_with(&asks), "{}", sent[before + 1].text);
+    let asks = "The account \"ana\" at example.org";
+    assert!(sent[before + 1].text.starts_with(asks), "{}", sent[before + 1].text);
     let page = p.browser(AWAY).see(&link).await.body;
     assert!(page.contains("<strong>new@example.org</strong>") && page.contains("<strong>ana</strong>"));
     assert_eq!(b.send(&link, "/confirm", &[("code", &code)]).await.status, 200);

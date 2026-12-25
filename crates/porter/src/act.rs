@@ -75,7 +75,7 @@ impl Act {
             return Ok(());
         };
         for to in people::backup::mailboxes(t, person)? {
-            let l = letters::warning(e, self.lang, &p.name, &self.place, &self.app.cfg.origin);
+            let l = letters::warning(e, self.lang, &p.name, &self.place, self.app.site());
             self.mail(t, &to, l)?;
         }
         Ok(())
@@ -95,20 +95,15 @@ impl Act {
         // Whoever reads it may have more than one account, or none here: the one that asks has a name.
         let who = people::get(t, person)?.map(|p| p.name).unwrap_or_default();
         for to in to {
-            let l = match p {
-                Purpose::ConfirmEmail | Purpose::ConfirmBackup => {
-                    letters::confirm(p, self.lang, &who, &self.app.cfg.origin, &link)
-                }
-                _ => letters::with_link(p, self.lang, &link),
-            };
-            self.mail(t, to, l)?;
+            self.mail(t, to, letters::with_link(p, self.lang, &who, self.app.site(), &link))?;
         }
         Ok(())
     }
 
-    pub fn mail_address(&self, t: &Transaction, p: Purpose, link: &str, to: &[String]) -> Result<()> {
+    /// A link that was made already, for the account `who`.
+    pub fn mail_address(&self, t: &Transaction, p: Purpose, who: &str, link: &str, to: &[String]) -> Result<()> {
         for to in to {
-            self.mail(t, to, letters::with_link(p, self.lang, link))?;
+            self.mail(t, to, letters::with_link(p, self.lang, who, self.app.site(), link))?;
         }
         Ok(())
     }
