@@ -53,25 +53,45 @@ impl Alerts {
             return None;
         }
         let device = match (plain(&d.device), plain(&d.client)) {
-            (d, c) if d.is_empty() && c.is_empty() => "A device".to_string(),
+            (d, c) if d.is_empty() && c.is_empty() => "An unnamed app".to_string(),
             (d, c) if d.is_empty() || d == c => c,
             (d, c) if c.is_empty() => d,
             (d, c) => format!("{d} ({c})"),
         };
-        let (title, who) = match whose {
+        let what = match why {
+            "unknown token" | "no token" | "media without a token" | "no token, at home" => {
+                "is not signed in any more. Signing in again on it fixes that."
+            }
+            "administration from outside" => "tried to change Jellyfin's settings, which only works from home.",
+            "too many wrong passwords, wait 15 minutes" => {
+                "typed too many wrong passwords. It can try again in 15 minutes."
+            }
+            "disabled in Jellyfin" => "tried an account that is disabled in Jellyfin.",
+            "this account needs a one-time code here" => {
+                "used a password, but this account needs a one-time code there."
+            }
+            "an administrator, from outside, with only a password" => {
+                "used an administrator's password away from home. Quick Connect or a one-time code works."
+            }
+            "not a route this gate lets through" => {
+                "asked for something that is never let through. If Jellyfin works there, there is nothing to do."
+            }
+            other => &format!("was refused: {other}."),
+        };
+        Some(match whose {
             Whose::Device(u) => (
-                format!("Jellyfin refused {}", plain(u)),
-                format!("{device} is a device of {}", plain(u)),
+                format!("{}: Jellyfin is not working on a device", plain(u)),
+                format!("{device} {what} Address: {ip}."),
             ),
             Whose::Home(u) => (
-                format!("Jellyfin refused a device near {}", plain(u)),
-                format!("{device} is where {} is signed in", plain(u)),
+                format!("Jellyfin kept out a device at {}'s address", plain(u)),
+                format!(
+                    "{device} {what} It is not one of {}'s known devices, only on the same network. \
+                     If nobody there is trying to watch, there is nothing to do. Address: {ip}.",
+                    plain(u)
+                ),
             ),
-        };
-        Some((
-            title,
-            format!("{who}. Why: {why}. From {ip}. Signing in again there is usually enough."),
-        ))
+        })
     }
 }
 
@@ -102,9 +122,9 @@ mod tests {
         let a = Alerts::new(None);
         let bob = Whose::Device("bob".into());
         let (title, body) = a.words(&bob, &tv("1"), IP, "unknown token", 0).unwrap();
-        assert_eq!(title, "Jellyfin refused bob");
+        assert_eq!(title, "bob: Jellyfin is not working on a device");
         assert!(
-            body.contains("Living room (Android TV)") && body.contains("unknown token"),
+            body.contains("Living room (Android TV) is not signed in any more"),
             "{body}"
         );
         assert!(a.words(&bob, &tv("1"), IP, "unknown token", AGAIN - 1).is_none());

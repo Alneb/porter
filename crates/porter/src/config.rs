@@ -104,6 +104,9 @@ pub struct Give {
     pub group: String,
     /// "Jellyfin: films".
     pub name: String,
+    /// A line under it, such as that everybody shares one account there.
+    #[serde(default)]
+    pub about: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -119,14 +122,19 @@ pub struct Mail {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Switching {
-    /// Accounts that ask for a key every time, whatever their page says.
+    /// Accounts that ask for a key, whatever their page says.
     pub always_key: Vec<String>,
+    /// For how many seconds after a key or code such an account asks for nothing, in the same browser. 0: every time.
+    pub remember: i64,
 }
 
 impl Default for Switching {
     fn default() -> Self {
         let always_key = vec!["admin".into()];
-        Switching { always_key }
+        Switching {
+            always_key,
+            remember: 0,
+        }
     }
 }
 
@@ -180,6 +188,9 @@ impl Config {
         }
         if self.home.iter().chain(&self.proxies).any(|n| n.prefix_len() == 0) {
             bail!("a network that holds every address");
+        }
+        if !(0..=30 * store::DAY).contains(&self.switching.remember) {
+            bail!("switching.remember is in seconds, 30 days at most");
         }
         Ok(())
     }
@@ -299,6 +310,9 @@ pub mod tests {
         assert!(wrong(|c| c.proxies.clear()));
         assert!(wrong(|c| c.home = vec!["0.0.0.0/0".parse().unwrap()]));
         assert_eq!(example().switching.always_key, ["admin"]);
+        assert_eq!(example().switching.remember, 0);
+        assert!(wrong(|c| c.switching.remember = -1));
+        assert!(wrong(|c| c.switching.remember = 31 * store::DAY));
         assert!(serde_json::from_value::<Switching>(json!({"alwayskey": []})).is_err());
     }
 }

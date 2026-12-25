@@ -13,6 +13,10 @@ pub struct New<'a> {
     pub label: &'a str,
     pub email: Option<&'a str>,
     pub groups: &'a [String],
+    /// One factor is enough for all of them.
+    pub one_ok: bool,
+    /// The account they have in a helper's app already: for one person only.
+    pub known_as: Option<&'a str>,
     pub places: u32,
     /// Who comes waits for the owner's yes.
     pub ask: bool,
@@ -26,6 +30,8 @@ pub struct Invite {
     pub label: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
+    pub one_ok: bool,
+    pub known_as: Option<String>,
     pub places: u32,
     pub ask: bool,
     pub person_until: Option<i64>,
@@ -42,8 +48,8 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
     if new.groups.is_empty() || !new.groups.iter().all(|g| may.contains(g) && one_line(g)) {
         anyhow::bail!("an invite for a group it may not give");
     }
-    // One address is one person.
-    let places = if new.email.is_some() {
+    // One address is one person, and so is one account.
+    let places = if new.email.is_some() || new.known_as.is_some() {
         1
     } else {
         new.places.clamp(1, 100)
@@ -52,8 +58,8 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
     let until = new.person_until.map_or(new.until, |p| p.min(new.until));
     let id = store::new_id()?;
     t.execute(
-        "INSERT INTO invites (id, label, email, groups, places, ask, person_until, by, created, until)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        "INSERT INTO invites (id, label, email, groups, places, ask, person_until, by, created, until, one_ok, known_as)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             id,
             new.label,
@@ -64,7 +70,9 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
             new.person_until,
             by.id,
             now,
-            until
+            until,
+            new.one_ok,
+            new.known_as
         ],
     )?;
     note(t, now, by.id, Kind::People, &format!("made the invite {id}"), by.place)?;
@@ -72,7 +80,7 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
 }
 
 fn get(t: &Transaction, id: &str, now: i64) -> Result<Option<Invite>> {
-    let q = "SELECT label, email, groups, places, ask, person_until, by, until FROM invites
+    let q = "SELECT label, email, groups, places, ask, person_until, by, until, one_ok, known_as FROM invites
              WHERE id = ?1 AND places > 0 AND until > ?2";
     let found = t.query_row(q, params![id, now], |r| {
         Ok(Invite {
@@ -85,6 +93,8 @@ fn get(t: &Transaction, id: &str, now: i64) -> Result<Option<Invite>> {
             person_until: r.get(5)?,
             by: r.get(6)?,
             until: r.get(7)?,
+            one_ok: r.get(8)?,
+            known_as: r.get(9)?,
         })
     });
     Ok(found.optional()?)
@@ -181,15 +191,16 @@ pub fn accept(t: &Transaction, code: &str, form: Form, place: &str, now: i64) ->
     let id = store::new_id()?;
     let state = if i.ask { "waiting" } else { "active" };
     let made = t.execute(
-        "INSERT INTO people (id, name, email, password, password_at, linked_at, state, invite, created, until)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8) ON CONFLICT (name) DO NOTHING",
-        params![id, name, email, password_hash, now, state, i.id, i.person_until],
+        "INSERT INTO people (id, name, email, password, password_at, linked_at, state, invite, created, until, known_as)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?5, ?8, ?9) ON CONFLICT (name) DO NOTHING",
+        params![id, name, email, password_hash, now, state, i.id, i.person_until, i.known_as],
     )?;
     if made != 1 {
         return Err(No::NameTaken.into());
     }
     for g in &i.groups {
-        t.execute("INSERT INTO groups VALUES (?1, ?2)", params![id, g])?;
+        let q = "INSERT INTO groups (person, name, one_ok) VALUES (?1, ?2, ?3)";
+        t.execute(q, params![id, g, i.one_ok])?;
     }
     let waits = if i.ask { " and waits for your yes" } else { "" };
     let what = format!("made an account with the invite {}{waits}", i.id);

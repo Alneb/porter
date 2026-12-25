@@ -28,6 +28,7 @@ use crate::codes::Codes;
 use crate::config::{Browser, Config, Password};
 use crate::creds::{self, Device};
 use crate::csrf::Csrf;
+use crate::front::{self, Front};
 use crate::jellyfin::{Jellyfin, Login, Odd, User};
 use crate::pages::PREFERS_FORM;
 use crate::people::{Entry, People};
@@ -53,6 +54,7 @@ pub struct App {
     pub codes: Codes,
     /// Wrong passwords, per home.
     pub brake: Brake<IpAddr>,
+    pub front: Front,
     pub alerts: Alerts,
     pub strangers: Strangers,
     pub people: Option<People>,
@@ -150,6 +152,8 @@ async fn verify(Ext(app): Ext<Arc<App>>, From(ip): From, headers: HeaderMap) -> 
         match app.state.whose(&d.id, ip, now) {
             // Somebody new at a friend's home, about to sign in.
             Some(Whose::Home(_)) if why == BEFORE_SIGN_IN => {}
+            // Never let through, signed in or not: only the log needs to know.
+            Some(Whose::Home(_)) if matches!(verdict, Verdict::Forbidden(_)) => {}
             Some(whose) => app.alerts.refused(&whose, &d, ip, why, now),
             None => {}
         }
@@ -427,6 +431,22 @@ async fn intercepted(
             }
             r
         }
+        ("GET" | "HEAD", s) if let Some(path) = front::copied(s) => {
+            app.front.copy(&app.jellyfin, &app.cfg.public_origin, path).await
+        }
+        ("POST", ["system", "ping"]) => {
+            let origin = &app.cfg.public_origin;
+            app.front.copy(&app.jellyfin, origin, "/System/Ping").await
+        }
+        ("GET" | "HEAD", ["getutctime"]) => front::clock(),
+        ("POST", ["quickconnect", "initiate"]) => {
+            let d = creds::device(&headers);
+            app.front.quick_start(&app.jellyfin, &d, ip, unix_now()).await
+        }
+        ("GET", ["quickconnect", "connect"]) => {
+            let (d, q) = (creds::device(&headers), uri.query().unwrap_or_default());
+            app.front.quick_state(&app.jellyfin, &d, ip, q).await
+        }
         ("GET" | "HEAD", ["users", "public"]) => Json(serde_json::json!([])).into_response(),
         ("POST", ["users", "authenticatebyname"]) => {
             // To its end, though the app may give up waiting: it can make an account, and a try is counted at
@@ -564,13 +584,20 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
             return broken("signing in", &e);
         }
     };
+    // Whose account it really is, whatever name was typed: Jellyfin may read a name in more ways than this
+    // gate, and an account may have been renamed.
+    let porters = app.people.as_ref().is_some_and(|p| p.of(&l.user.id).is_some());
+    let other_rule = account.is_none() && app.cfg.by_jellyfin(&l.user.name).is_some();
     // An administrator nobody listed: a password alone is not enough from outside.
     let unlisted_admin = l.user.policy.is_administrator && account.is_none() && !local;
-    if unlisted_admin && app.cfg.enforce {
+    if porters || app.cfg.enforce && (other_rule || unlisted_admin) {
         if let Err(e) = app.jellyfin.end(&l.token).await {
-            tracing::error!(target: "gate", user = l.user.name, "ending a refused administrator session: {e:#}");
+            tracing::error!(target: "gate", user = l.user.name, "ending a refused session: {e:#}");
         }
-        return by_rule("an administrator, from outside, with only a password");
+        return by_rule(match unlisted_admin {
+            true => "an administrator, from outside, with only a password",
+            false => "an account with rules of its own, under another spelling",
+        });
     }
     if !allowed || unlisted_admin {
         tracing::info!(target: "gate", %ip, user = l.user.name, "would refuse this password sign-in");

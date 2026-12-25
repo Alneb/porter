@@ -6,6 +6,7 @@ use axum::extract::{Form, Query};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use people::about::{self, About, FIELDS};
+use people::backup::{self, Backup};
 use people::{No, Person};
 use qrcode::{Color, QrCode};
 use signin::link::Purpose;
@@ -38,10 +39,19 @@ async fn person(v: &Visit, id: &str) -> Result<Option<Person>> {
     v.app.store.change(move |t| people::get(t, &id)).await
 }
 
-fn show(v: &Visit, p: &Person, whose: bool, a: &About, say: Option<&str>, saved: bool) -> Answered {
+async fn backups(v: &Visit, id: &str) -> Result<Vec<Backup>> {
+    let id = id.to_string();
+    v.app.store.change(move |t| backup::of(t, &id)).await
+}
+
+async fn show(v: &Visit, p: &Person, whose: bool, a: &About, say: Option<&str>, saved: bool) -> Answered {
+    let others = backups(v, &p.id).await?;
+    let others: Vec<_> = others.iter().map(|b| (&b.email[..], b.ok)).collect();
     let e = pages::Email {
         now: p.email.as_deref(),
         ok: p.email_ok,
+        backups: &others,
+        mail: v.app.cfg.mail.is_some(),
     };
     Ok(v.show(
         say.is_some(),
@@ -49,8 +59,8 @@ fn show(v: &Visit, p: &Person, whose: bool, a: &About, say: Option<&str>, saved:
     ))
 }
 
-fn stale(v: &Visit, p: &Person, whose: bool, f: &Sent) -> Answered {
-    show(v, p, whose, &typed(f), Some(sorry(&v.look, Sorry::Stale)), false)
+async fn stale(v: &Visit, p: &Person, whose: bool, f: &Sent) -> Answered {
+    show(v, p, whose, &typed(f), Some(sorry(&v.look, Sorry::Stale)), false).await
 }
 
 async fn save(v: &Visit, p: &Person, whose: bool, new: About) -> Answered {
@@ -61,13 +71,13 @@ async fn save(v: &Visit, p: &Person, whose: bool, new: About) -> Answered {
     };
     let done = v.app.store.change(work).await;
     match done {
-        Ok(()) => show(v, p, whose, &new, None, true),
+        Ok(()) => show(v, p, whose, &new, None, true).await,
         Err(e) if e.downcast_ref() == Some(&No::BadField) => {
             let say = v.look.lang.t(
                 "One of these is not written as it should be. A link starts with https://, a phone with + and its country.",
                 "Algo no está escrito como debe. Un enlace empieza por https://, un teléfono por + y su país.",
             );
-            show(v, p, whose, &new, Some(say), false)
+            show(v, p, whose, &new, Some(say), false).await
         }
         Err(e) => Err(e.into()),
     }
@@ -75,7 +85,7 @@ async fn save(v: &Visit, p: &Person, whose: bool, new: About) -> Answered {
 
 pub async fn mine(m: Me) -> Answered {
     match person(&m.v, &m.s.person).await? {
-        Some(p) => show(&m.v, &p, false, &p.about, None, false),
+        Some(p) => show(&m.v, &p, false, &p.about, None, false).await,
         None => Ok(to("/signin")),
     }
 }
@@ -83,7 +93,7 @@ pub async fn mine(m: Me) -> Answered {
 pub async fn mine_save(m: Me, Form(f): Form<Sent>) -> Answered {
     match person(&m.v, &m.s.person).await? {
         Some(p) if m.v.good(&f) => save(&m.v, &p, false, typed(&f)).await,
-        Some(p) => stale(&m.v, &p, false, &f),
+        Some(p) => stale(&m.v, &p, false, &f).await,
         None => Ok(to("/signin")),
     }
 }
@@ -93,7 +103,7 @@ pub async fn theirs(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
     let Some(who) = person(&v, &q.id).await? else {
         return Ok(to("/people"));
     };
-    show(&v, &who, true, &who.about, None, false)
+    show(&v, &who, true, &who.about, None, false).await
 }
 
 pub async fn theirs_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
@@ -102,7 +112,7 @@ pub async fn theirs_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         return Ok(to("/people"));
     };
     if !v.good(&f) {
-        return stale(&v, &who, true, &f);
+        return stale(&v, &who, true, &f).await;
     }
     save(&v, &who, true, typed(&f)).await
 }
@@ -112,7 +122,7 @@ fn change_email(act: &Act, t: &Transaction, who: &str, email: &str) -> Result<()
     if people::new_email(t, act.by(), who, email, act.now)? {
         act.warn(t, who, Event::NewEmail)?;
     }
-    act.mail_link(t, Purpose::ConfirmEmail, who, email, email)
+    act.mail_link(t, Purpose::ConfirmEmail, who, email, &[email.into()])
 }
 
 async fn email_page(v: &Visit, who: &Person, whose: bool, typed: &str, say: Option<&str>, sent: bool) -> Answered {
@@ -198,6 +208,78 @@ pub async fn their_email_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered 
         return Ok(to("/people"));
     }
     email_send(&v, &who, true, &f.email).await
+}
+
+/// As for the main address: whoever holds one can get a new password (4).
+pub async fn backup(m: Me) -> Answered {
+    if !m.fresh(OPEN) {
+        return Ok(prove_first("/email/backup"));
+    }
+    if m.v.app.cfg.mail.is_none() || !m.may_add().await? {
+        return Ok(m.not_here());
+    }
+    m.v.ok(pages::backup(&m.v.look, "", None, false))
+}
+
+/// The change itself, or why not.
+async fn change_backup(
+    m: &Me,
+    f: &Sent,
+    work: impl FnOnce(&Transaction, &Act, &str) -> Result<()> + Send + 'static,
+) -> Result<Option<No>> {
+    let (act, email) = (m.v.act(), f.email.trim().to_string());
+    let done = m.v.app.store.change(move |t| {
+        act.still(t)?;
+        work(t, &act, &email)
+    });
+    match done.await {
+        Ok(()) => Ok(None),
+        Err(e) => e.downcast::<No>().map(Some),
+    }
+}
+
+pub async fn backup_add(m: Me, Form(f): Form<Sent>) -> Answered {
+    if !m.v.good(&f) || !m.fresh(SEND) {
+        return Ok(prove_first("/email/backup"));
+    }
+    if m.v.app.cfg.mail.is_none() || !m.may_add().await? {
+        return Ok(m.not_here());
+    }
+    let work = |t: &Transaction, act: &Act, email: &str| {
+        if !tries::take_short(t, &format!("mail {}", act.who), act.now)? {
+            return Err(No::BadEmail.into());
+        }
+        backup::add(t, act.by(), email, act.now)?;
+        act.warn(t, &act.who, Event::NewBackup)?;
+        act.mail_link(t, Purpose::ConfirmBackup, &act.who, email, &[email.into()])
+    };
+    let no = change_backup(&m, &f, work).await?;
+    let say = m.v.look.lang.t(
+        "That is not another email address, you have three already, or you tried too often.",
+        "Eso no es otro correo, ya tienes tres o lo has intentado demasiadas veces.",
+    );
+    let (typed, say) = if no.is_some() {
+        (&f.email[..], Some(say))
+    } else {
+        ("", None)
+    };
+    Ok(m.v.show(no.is_some(), pages::backup(&m.v.look, typed, say, no.is_none())))
+}
+
+pub async fn backup_remove(m: Me, Form(f): Form<Sent>) -> Answered {
+    if !m.v.good(&f) || !m.fresh(SEND) {
+        return Ok(prove_first("/about"));
+    }
+    if !m.may_add().await? {
+        return Ok(m.not_here());
+    }
+    let work = |t: &Transaction, act: &Act, email: &str| {
+        // First, so that the one removed hears of it too.
+        act.warn(t, &act.who, Event::BackupGone)?;
+        backup::remove(t, act.by(), email, act.now)
+    };
+    change_backup(&m, &f, work).await?;
+    Ok(to("/about"))
 }
 
 // ---- Codes ----

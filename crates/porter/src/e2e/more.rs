@@ -45,7 +45,7 @@ async fn guest(p: &Porter) {
         "INSERT INTO invites (id, label, groups, places, ask, by, created, until) VALUES ('i1', 'Film night', 'films', 0, 0, 'c3', 0, 0);
          INSERT INTO people (id, name, email, email_ok, password, state, invite, created)
            SELECT 'g1', 'gus', 'gus@example.net', 1, password, 'active', 'i1', 0 FROM people WHERE id = 'a1';
-         INSERT INTO groups VALUES ('g1', 'films')",
+         INSERT INTO groups (person, name) VALUES ('g1', 'films')",
     )
     .await;
 }
@@ -378,4 +378,147 @@ async fn a_path_with_letters_as_they_are() {
         .header("x-original-method", "GET")
         .header("cookie", format!("{SITE}={}", b.jar[SITE]));
     assert_eq!(p.send(r, String::new()).await.status, 200);
+}
+
+/// Somebody from the configuration: the owner adds to what they open, and a start does not undo it.
+#[tokio::test]
+async fn ticking_groups_for_somebody_in_the_configuration() {
+    let p = porter().await;
+    let mut o = owner(&p).await;
+    let groups = |id: &'static str| {
+        let q = "SELECT coalesce(group_concat(name, ' ' ORDER BY name), '') FROM groups WHERE person = ?1";
+        p.app
+            .store
+            .change(move |t| Ok(t.query_row(q, [id], |r| r.get::<_, String>(0))?))
+    };
+    let one = "/people/one?id=b2";
+    let page = o.see(one).await.body;
+    assert!(
+        page.contains("Set in the server's configuration")
+            && page.contains("<strong>other</strong>")
+            && !page.contains("name=\"until\"")
+    );
+    let form = [
+        ("id", "b2"),
+        ("gives:films", "1"),
+        ("gives:admin", "1"),
+        ("until", "2030-01-01"),
+    ];
+    o.send(one, "/people/opens", &form).await;
+    assert_eq!(groups("b2").await.unwrap(), "films other");
+    let end = |t: &store::Transaction| {
+        let q = "SELECT until FROM people WHERE id = 'b2'";
+        Ok(t.query_row(q, [], |r| r.get::<_, Option<i64>>(0))?)
+    };
+    assert_eq!(
+        p.app.store.change(end).await.unwrap(),
+        None,
+        "said in the configuration"
+    );
+    o.send(one, "/people/opens", &[("id", "b2")]).await;
+    assert_eq!(groups("b2").await.unwrap(), "other");
+
+    // Given by the configuration as well: no tick, and a form cannot take it away or ease it.
+    p.sql("INSERT INTO groups (person, name, listed) VALUES ('b2', 'series', 1)")
+        .await;
+    let page = o.see(one).await.body;
+    assert!(page.contains("<strong>Jellyfin: series</strong>") && !page.contains("gives:series"));
+    for form in [
+        &[("id", "b2")][..],
+        &[("id", "b2"), ("gives:series", "1"), ("one_ok", "1")],
+    ] {
+        o.send(one, "/people/opens", form).await;
+        assert_eq!(groups("b2").await.unwrap(), "other series");
+    }
+    let eased = |t: &store::Transaction| Ok(t.query_row("SELECT sum(one_ok) FROM groups", [], |r| r.get::<_, i64>(0))?);
+    assert_eq!(p.app.store.change(eased).await.unwrap(), 0);
+
+    // Not the owner's own accounts.
+    assert!(!o.see("/people/one?id=c3").await.body.contains("/people/opens"));
+    o.send(one, "/people/opens", &[("id", "c3"), ("gives:films", "1")])
+        .await;
+    assert_eq!(groups("c3").await.unwrap(), "admin");
+}
+
+#[tokio::test]
+async fn the_icon() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    assert!(b.see("/signin").await.body.contains("href=\"/icon.svg\""));
+    for path in ["/icon.svg", "/icon.png", "/favicon.ico"] {
+        assert_eq!(b.see(path).await.status, 200, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn a_backup_email() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let mut b = p.browser(HOME);
+    b.sign_in("ana", "right password", "").await;
+    let at = "/email/backup";
+    assert_eq!(
+        b.send(at, at, &[("email", "ANA@example.net")]).await.status,
+        403,
+        "the main one"
+    );
+    let before = p.letters().await.len();
+    assert_eq!(b.send(at, at, &[("email", "ana@else.example")]).await.status, 200);
+    let sent = p.letters().await;
+    let to: Vec<_> = sent[before..].iter().map(|l| &l.to[..]).collect();
+    assert_eq!(to, ["ana@example.net", "ana@else.example"], "a warning, and the link");
+    let link = link_in(&sent[before + 1].text, "confirm-backup");
+    let code = link.split('=').nth(1).unwrap().to_string();
+
+    // It gets nothing before it has answered, and its link is good for nothing else.
+    p.browser(AWAY)
+        .send("/forgot", "/forgot", &[("name", "ana@else.example")])
+        .await;
+    assert_eq!(p.letters().await.len(), before + 2);
+    assert_eq!(b.see(&format!("/confirm?code={code}")).await.status, 404);
+    assert_eq!(b.see(&link).await.status, 200);
+    assert_eq!(b.send(&link, "/confirm-backup", &[("code", &code)]).await.status, 200);
+    assert_eq!(b.see(&link).await.status, 404, "once");
+
+    // Now the same link goes to both, and nobody signs in with it.
+    p.browser(AWAY)
+        .send("/forgot", "/forgot", &[("name", "ana@else.example")])
+        .await;
+    let sent = p.letters().await;
+    let resets: Vec<_> = sent.iter().filter(|l| l.text.contains("/reset?code=")).collect();
+    assert_eq!(resets.len(), 2);
+    assert_eq!(resets[0].text, resets[1].text);
+    let mut no = p.browser(AWAY);
+    no.sign_in("ana@else.example", "right password", "").await;
+    assert_eq!(no.see("/me").await.to, "/signin");
+
+    // Somebody else's main address stands for them, though it is a backup of ana's.
+    p.sql("INSERT INTO backup_emails VALUES ('a1', 'bob@example.net', 1)")
+        .await;
+    p.browser(AWAY)
+        .send("/forgot", "/forgot", &[("name", "bob@example.net")])
+        .await;
+    assert_eq!(p.letters().await.last().unwrap().to, "bob@example.net");
+    assert_eq!(p.letters().await.len(), sent.len() + 1);
+
+    // Three at most, and one that is taken out gets nothing more: the link on its way is void.
+    b.send(at, at, &[("email", "third@example.org")]).await;
+    assert_eq!(b.send(at, at, &[("email", "fourth@example.org")]).await.status, 403);
+    b.send("/about", "/email/backup/remove", &[("email", "ana@else.example")])
+        .await;
+    let reset = link_in(&resets[0].text, "reset");
+    assert_eq!(b.see(&reset).await.status, 404);
+    let page = b.see("/about").await.body;
+    assert!(!page.contains("ana@else.example") && page.contains("bob@example.net"));
+
+    // From away, with only a password: no.
+    let mut away = p.browser(AWAY);
+    away.sign_in("ana", "right password", "").await;
+    assert_eq!(away.see(at).await.status, 403);
+    let sent = away.send("/about", at, &[("email", "thief@example.org")]).await;
+    assert_eq!(sent.status, 403);
+    away.send("/about", "/email/backup/remove", &[("email", "bob@example.net")])
+        .await;
+    let page = b.see("/about").await.body;
+    assert!(!page.contains("thief@example.org") && page.contains("bob@example.net"));
 }

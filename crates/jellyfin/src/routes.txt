@@ -1,5 +1,5 @@
 # Jellyfin 12.4's operations by who may call them, generated from its /api-docs/openapi.json:
-# open = no login · media = no login, pictures and streams · admin = administrators · user = any login · refused = never
+# own = the gate answers it itself, nothing unsigned reaches Jellyfin · media = no login, pictures and streams · admin = administrators · user = any login · refused = never
 # Changed by hand: ForgotPassword is refused (it writes a PIN file on the server), ConfigurationPage and Restart are admin.
 # Served but not in the API description (Fladder asks for them): the /Users/{userId}/Images routes, and the SSO plugin's settings, at the end.
 user GET /Albums/{itemId}/InstantMix
@@ -31,11 +31,11 @@ admin GET /Backup
 admin POST /Backup/Create
 admin GET /Backup/Manifest
 admin POST /Backup/Restore
-open GET /Branding/Configuration
-open GET /Branding/Css
-open GET /Branding/Css.css
+own GET /Branding/Configuration
+own GET /Branding/Css
+own GET /Branding/Css.css
 admin DELETE /Branding/Splashscreen
-open GET /Branding/Splashscreen
+own GET /Branding/Splashscreen
 admin POST /Branding/Splashscreen
 user GET /Channels
 user GET /Channels/Features
@@ -66,7 +66,7 @@ media GET /Genres/{name}/Images/{imageType}
 media HEAD /Genres/{name}/Images/{imageType}
 media GET /Genres/{name}/Images/{imageType}/{imageIndex}
 media HEAD /Genres/{name}/Images/{imageType}/{imageIndex}
-open GET /GetUtcTime
+own GET /GetUtcTime
 user DELETE /Items
 user GET /Items
 user GET /Items/Counts
@@ -229,9 +229,9 @@ admin GET /Plugins/{pluginId}/{version}/Image
 user GET /Providers/Lyrics/{lyricId}
 user GET /Providers/Subtitles/Subtitles/{subtitleId}
 user POST /QuickConnect/Authorize
-open GET /QuickConnect/Connect
-open GET /QuickConnect/Enabled
-open POST /QuickConnect/Initiate
+own GET /QuickConnect/Connect
+own GET /QuickConnect/Enabled
+own POST /QuickConnect/Initiate
 admin GET /Repositories
 admin POST /Repositories
 admin GET /ScheduledTasks
@@ -308,12 +308,12 @@ user GET /System/Configuration/{key}
 admin POST /System/Configuration/{key}
 user GET /System/Endpoint
 user GET /System/Info
-open GET /System/Info/Public
+own GET /System/Info/Public
 admin GET /System/Info/Storage
 admin GET /System/Logs
 admin GET /System/Logs/Log
-open GET /System/Ping
-open POST /System/Ping
+own GET /System/Ping
+own POST /System/Ping
 admin POST /System/Restart
 admin POST /System/Shutdown
 user GET /Trailers
@@ -333,15 +333,15 @@ user DELETE /UserPlayedItems/{itemId}
 user POST /UserPlayedItems/{itemId}
 user GET /Users
 user POST /Users
-refused POST /Users/AuthenticateByName
-refused POST /Users/AuthenticateWithQuickConnect
+own POST /Users/AuthenticateByName
+own POST /Users/AuthenticateWithQuickConnect
 user POST /Users/Configuration
 refused POST /Users/ForgotPassword
 refused POST /Users/ForgotPassword/Pin
 user GET /Users/Me
 admin POST /Users/New
 user POST /Users/Password
-open GET /Users/Public
+own GET /Users/Public
 admin DELETE /Users/{userId}
 user GET /Users/{userId}
 admin POST /Users/{userId}/Policy

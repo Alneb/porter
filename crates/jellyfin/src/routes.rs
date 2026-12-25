@@ -10,7 +10,7 @@ use std::sync::LazyLock;
 /// What a request must bring.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Nothing: the web client's files and what apps ask before signing in.
+    /// Nothing: the web client's files.
     Open,
     /// Pictures and streams, which Jellyfin serves without a token: a token or a lease.
     Media,
@@ -18,7 +18,7 @@ pub enum Access {
     User,
     /// An issued token AND an administration network.
     Admin,
-    /// Never let through.
+    /// Never let through: nobody may, or the gate answers it itself (`front`, signing in).
     Refused,
 }
 
@@ -67,7 +67,8 @@ static ROUTES: LazyLock<Vec<Route>> = LazyLock::new(|| {
                 panic!("routes.txt: bad line {l:?}");
             };
             let access = match kind {
-                "open" => Access::Open,
+                // The proxy sends these to the gate itself; one that it did not goes nowhere.
+                "own" => Access::Refused,
                 "media" => Access::Media,
                 "user" => Access::User,
                 "admin" => Access::Admin,
@@ -185,7 +186,7 @@ mod tests {
             ("GET", "/web/ConfigurationPages", Admin),
             ("GET", "/web/configurationpage", Admin),
             ("POST", "/web/index.html", User),
-            ("GET", "/System/Info/Public", Open),
+            ("GET", "/System/Info/Public", Refused),
             ("get", "/System/Info/Public", User), // methods are case-sensitive
             ("GET", "/System/Info", User),
             ("GET", "/system/configuration/network", User),

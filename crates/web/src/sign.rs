@@ -221,15 +221,21 @@ pub fn prove(l: &Look, rd: &str, a: &Account, can: bool, say: Option<Sorry>) -> 
 }
 
 /// After a button on a page that was too old to be believed.
-pub fn signout(l: &Look) -> Markup {
+/// `stale`: they pressed the button already, on a page that was too old.
+pub fn signout(l: &Look, stale: bool) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     page(
         l,
         Width::One,
         t("Sign out", "Cerrar sesión"),
         html! {
-            h1 { (t("You are still signed in", "Tu sesión sigue abierta")) }
-            p.lead { (sorry(l, Sorry::Stale)) }
+            @if stale {
+                h1 { (t("You are still signed in", "Tu sesión sigue abierta")) }
+                p.lead { (sorry(l, Sorry::Stale)) }
+            } @else {
+                h1 { (t("Sign out?", "¿Cerrar sesión?")) }
+                p.lead { (t("Of every account in this browser.", "De todas las cuentas de este navegador.")) }
+            }
             form method="post" action="/signout" { (hidden(l, "")) button.btn.main.full { (t("Sign out", "Cerrar sesión")) } }
             div.end-links { a href="/me" { (t("Back", "Volver")) } }
         },

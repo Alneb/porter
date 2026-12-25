@@ -17,11 +17,59 @@ pub struct Person {
     pub until: Option<i64>,
     /// Names of what they may open.
     pub opens: Vec<String>,
+    /// One factor is enough for those.
+    pub one_ok: bool,
+    pub known_as: Option<String>,
+    /// Groups the pages do not give: the configuration did.
+    pub set: Vec<String>,
     pub sessions: usize,
     /// Asked for by the pages, not by the configuration: may be changed here.
     pub guest: bool,
     /// One of those who manage the others.
     pub owner: bool,
+}
+
+/// Something the owner can tick.
+#[derive(Debug, Clone, Copy)]
+pub struct Give<'a> {
+    pub group: &'a str,
+    pub name: &'a str,
+    pub about: &'a str,
+}
+
+/// Accounts somebody may have had before, in an app that is not signed in to with porter alone.
+pub struct Accounts {
+    pub app: String,
+    pub free: Vec<String>,
+}
+
+/// `accounts`: those to choose from, and the chosen one.
+fn boxes(
+    l: &Look,
+    titled: bool,
+    gives: &[Give],
+    has: &[String],
+    one_ok: bool,
+    accounts: Option<(&Accounts, &str)>,
+) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    html! {
+        fieldset { @if titled { legend { (t("May open", "Podrá abrir")) } } @for g in gives {
+            label.pick { input type="checkbox" name=(format!("gives:{}", g.group)) value="1" checked[has.iter().any(|h| h == g.group)];
+                span { (g.name) @if !g.about.is_empty() { small { (g.about) } } } }
+        } }
+        label.pick { input type="checkbox" name="one_ok" value="1" checked[one_ok];
+            span { (t("A password is enough", "Basta la contraseña"))
+                small { (t("Unticked, these apps also ask for a code or key where the configuration says so.",
+                    "Sin marcar, estas apps piden además un código o una llave donde lo diga la configuración.")) } } }
+        @if let Some((all, chosen)) = accounts {
+            label.field { (t("Their account in", "Su cuenta en")) " " (all.app) select name="known_as" {
+                    option value="" { (t("A new one", "Una nueva")) }
+                    @for a in &all.free { option value=(a) selected[a == chosen] { (a) } } }
+                small { (t("One they had before keeps what they watched. It is linked once their account here exists: then it sees only what is ticked, and its old password stops working.",
+                    "Una que ya tenían conserva lo que han visto. Se enlaza cuando exista su cuenta aquí: entonces verá solo lo marcado, y su contraseña anterior dejará de servir.")) } }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -51,8 +99,8 @@ fn state(l: &Look, s: &str) -> Markup {
 fn about(l: &Look, p: &Person) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     html! {
-        @if !p.guest { (t("Set in the server's configuration", "Según la configuración del servidor")) }
-        @else if p.opens.is_empty() { (t("Opens nothing", "No abre nada")) } @else { (p.opens.join(", ")) } "."
+        @if !p.set.is_empty() { (t("Groups:", "Grupos:")) " " (p.set.join(", ")) ". " }
+        @if !p.opens.is_empty() { (p.opens.join(", ")) "." } @else if p.set.is_empty() { (t("Opens nothing.", "No abre nada.")) }
         @if let Some(u) = p.until { " " (t("Until", "Hasta el")) " " (day(l, u - 1)) "." }
     }
 }
@@ -103,15 +151,16 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite]) -> Markup {
 }
 
 /// `gives`: group and name of everything the pages may give.
-pub fn one(
-    l: &Look,
-    p: &Person,
-    has: &[String],
-    gives: &[(String, String)],
-    mail: bool,
-    until: &str,
-    say: Option<&str>,
-) -> Markup {
+/// What the forms offer.
+pub struct Offer<'a> {
+    pub gives: &'a [Give<'a>],
+    pub accounts: Option<&'a Accounts>,
+    pub mail: bool,
+}
+
+pub fn one(l: &Look, p: &Person, has: &[String], o: &Offer, until: &str, say: Option<&str>) -> Markup {
+    let (gives, mail) = (o.gives, o.mail);
+    let accounts = o.accounts.map(|a| (a, p.known_as.as_deref().unwrap_or_default()));
     let t = |en, es| l.lang.t(en, es);
     let line = |title: &str, text: Markup, button: Markup| {
         html! {
@@ -129,13 +178,15 @@ pub fn one(
                 None => { (t("No email", "Sin correo")) }
             } }
                 (bad(say))
-            @if p.guest { section { h2 { (t("May open", "Puede abrir")) }
+            @if !p.set.is_empty() { section { h2 { (t("Groups", "Grupos")) }
+                p.about { (t("Set in the server's configuration, so not changed here.", "Puestos en la configuración del servidor: no se cambian aquí.")) }
+                ul.rows { @for g in &p.set { li { div.what { strong { (g) } } } } }
+            } }
+            @if !p.owner && !gives.is_empty() { section { h2 { @if p.set.is_empty() { (t("May open", "Puede abrir")) } @else { (t("May also open", "También puede abrir")) } }
                 form.form method="post" action="/people/opens" { (hidden(l, "")) input type="hidden" name="id" value=(p.id);
-                    fieldset { @for (group, name) in gives {
-                        label.pick { input type="checkbox" name=(format!("gives:{group}")) value="1" checked[has.contains(group)]; span { (name) } }
-                    } }
-                    label.field { (t("Until", "Hasta")) input type="date" name="until" value=(until);
-                        small { (t("Empty: no end.", "Vacío: sin fin.")) } }
+                    (boxes(l, false, gives, has, p.one_ok, accounts))
+                    @if p.guest { label.field { (t("Until", "Hasta")) input type="date" name="until" value=(until);
+                        small { (t("Empty: no end.", "Vacío: sin fin.")) } } }
                     button.btn.main { (t("Save", "Guardar")) }
                 }
             } }
@@ -203,9 +254,13 @@ pub struct Inviting {
     pub days: String,
     pub until: String,
     pub wait: bool,
+    pub one_ok: bool,
+    pub known_as: String,
 }
 
-pub fn invite(l: &Look, gives: &[(String, String)], mail: bool, f: &Inviting, say: Option<&str>) -> Markup {
+pub fn invite(l: &Look, o: &Offer, f: &Inviting, say: Option<&str>) -> Markup {
+    let (gives, mail) = (o.gives, o.mail);
+    let accounts = o.accounts.map(|a| (a, &f.known_as[..]));
     let t = |en, es| l.lang.t(en, es);
     page(
         l,
@@ -221,9 +276,7 @@ pub fn invite(l: &Look, gives: &[(String, String)], mail: bool, f: &Inviting, sa
                 @if mail { label.field { (t("Their email", "Su correo")) input name="email" type="email" maxlength="254" placeholder=(t("optional", "opcional")) value=(f.email);
                     small { (t("Porter sends the link, and the email is tied to their account. Empty: you send the link yourself, and they may add an email.",
                         "Porter envía el enlace y el correo queda unido a su cuenta. Vacío: envías tú el enlace, y pueden añadir un correo.")) } } }
-                fieldset { legend { (t("May open", "Podrá abrir")) } @for (group, name) in gives {
-                    label.pick { input type="checkbox" name=(format!("gives:{group}")) value="1" checked[f.gives.contains(group)]; span { (name) } }
-                } }
+                (boxes(l, true, gives, &f.gives, f.one_ok, accounts))
                 div.two {
                     label.field { (t("For how many people", "Para cuántas personas")) input name="places" type="number" min="1" max="100" value=(if f.places.is_empty() { "1" } else { &f.places }); }
                     label.field { (t("The link works for", "El enlace sirve durante")) select name="days" {
@@ -443,7 +496,7 @@ pub fn recover(l: &Look, code: &str) -> Markup {
 }
 
 /// Opening a link changes nothing: mail scanners open them too. The button does.
-pub fn confirm(l: &Look, code: &str) -> Markup {
+pub fn confirm(l: &Look, action: &str, code: &str) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     let title = t("Is this your email?", "¿Es este tu correo?");
     page(
@@ -452,7 +505,7 @@ pub fn confirm(l: &Look, code: &str) -> Markup {
         title,
         html! {
             h1 { (title) }
-            form method="post" action="/confirm" { (hidden(l, "")) input type="hidden" name="code" value=(code);
+            form method="post" action=(action) { (hidden(l, "")) input type="hidden" name="code" value=(code);
                 button.btn.main.full { (t("Yes, it is mine", "Sí, es mío")) } }
         },
     )

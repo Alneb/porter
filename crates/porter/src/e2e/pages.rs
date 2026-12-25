@@ -84,6 +84,76 @@ async fn several_accounts_and_what_switching_asks() {
 }
 
 #[tokio::test]
+async fn the_old_address_for_signing_out() {
+    let p = porter().await;
+    let mut b = p.browser(HOME);
+    assert_eq!(b.see("/logout").await.to, "/signin");
+    b.sign_in("ana", "right password", "").await;
+    // Looking is not enough: any site can link to it.
+    assert!(
+        b.see("/logout?rd=https://evil.example.net/")
+            .await
+            .body
+            .contains("Sign out?")
+    );
+    assert_eq!(b.see("/me").await.status, 200);
+    assert_eq!(b.send("/logout", "/signout", &[]).await.to, "/signin");
+    assert_eq!(b.see("/me").await.to.split('?').next(), Some("/signin"));
+}
+
+#[tokio::test]
+async fn a_key_is_remembered_for_a_while() {
+    let mut cfg = example();
+    cfg.switching.remember = 3600;
+    let p = porter_with(cfg).await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("admin", "right password", "").await;
+    b.sign_in("ana", "right password", "").await;
+    let page = b.see("/accounts").await.body;
+    let id = |name: &str| value(page.split(&format!("<strong>{name}</strong>")).nth(1).unwrap(), "id");
+    let (admin, ana) = (id("admin"), id("ana"));
+
+    // Never proved with a second factor: a password is not enough.
+    assert_eq!(
+        b.send("/accounts", "/accounts/switch", &[("id", &admin)]).await.status,
+        403
+    );
+
+    p.sql("UPDATE sessions SET second_at = unixepoch() - 3000 WHERE person = 'c3'")
+        .await;
+    for _ in 0..2 {
+        assert_eq!(
+            b.send("/accounts", "/accounts/switch", &[("id", &admin)]).await.to,
+            "/me"
+        );
+        b.send("/accounts", "/accounts/switch", &[("id", &ana)]).await;
+    }
+    // Had switching made it last longer, this would still let them in.
+    p.sql("UPDATE sessions SET second_at = second_at - 700 WHERE person = 'c3'")
+        .await;
+    assert_eq!(
+        b.send("/accounts", "/accounts/switch", &[("id", &admin)]).await.status,
+        403
+    );
+
+    // It counts for the browser it was used in.
+    p.sql("UPDATE sessions SET second_at = unixepoch() WHERE person = 'c3'")
+        .await;
+    let mut other = p.browser(AWAY);
+    other.sign_in("admin", "right password", "").await;
+    other.sign_in("ana", "right password", "").await;
+    let page = other.see("/accounts").await.body;
+    let theirs = value(page.split("<strong>admin</strong>").nth(1).unwrap(), "id");
+    assert_eq!(
+        other
+            .send("/accounts", "/accounts/switch", &[("id", &theirs)])
+            .await
+            .status,
+        403
+    );
+}
+
+#[tokio::test]
 async fn people_is_for_the_owner_only() {
     let p = porter().await;
     let mut ana = p.browser(HOME);
@@ -322,4 +392,101 @@ async fn from_the_configuration_to_the_owner() {
         "/second?rd=https%3A//auth.example.org/people",
         "the owner, before a second factor"
     );
+}
+
+/// Two factors for an app, unless the owner says a password is enough; and then only for what they ticked.
+#[tokio::test]
+async fn a_password_is_enough() {
+    let mut cfg = example();
+    cfg.rules = serde_json::from_value(serde_json::json!({"default_policy": "deny", "rules": [
+        {"domain": "photos.example.org", "policy": "two_factor", "subject": "group:films"},
+        {"domain": "router.example.org", "policy": "two_factor", "subject": ["group:admin", "group:other"]},
+        {"domain": "bank.example.org", "policy": "two_factor"},
+    ]}))
+    .unwrap();
+    let p = porter_with(cfg).await;
+    let mut o = owner(&p).await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("bob", "right password", "").await;
+    let one = "/people/one?id=b2";
+    o.send(one, "/people/opens", &[("id", "b2"), ("gives:films", "1")])
+        .await;
+    assert_ne!(b.open(PHOTOS).await.status, 200, "both, unless said otherwise");
+    let form = [("id", "b2"), ("gives:films", "1"), ("one_ok", "1")];
+    o.send(one, "/people/opens", &form).await;
+    assert_eq!(b.open(PHOTOS).await.status, 200);
+    assert_ne!(
+        b.open(ROUTER).await.status,
+        200,
+        "from the configuration: as strict as before"
+    );
+    let bank = "https://bank.example.org/";
+    assert_ne!(b.open(bank).await.status, 200, "a rule for everybody");
+    o.send(one, "/people/opens", &[("id", "b2"), ("gives:films", "1")])
+        .await;
+    assert_ne!(b.open(PHOTOS).await.status, 200, "and back, for a session that is open");
+
+    // The same on an invite.
+    let form = [("name", "Eva"), ("gives:films", "1"), ("days", "7"), ("one_ok", "1")];
+    let made = o.send("/people/invite", "/people/invite", &form).await.body;
+    let link = link_in(&made, "join");
+    let code = link.split('=').nth(1).unwrap().to_string();
+    let pw = "a long password";
+    let form = [("code", &code[..]), ("name", "eva"), ("password", pw), ("again", pw)];
+    let mut eva = p.browser(AWAY);
+    eva.send(&link, "/join", &form).await;
+    eva.sign_in("eva", pw, "").await;
+    assert_eq!(eva.open(PHOTOS).await.status, 200);
+}
+
+/// An invite only remembers which account is meant; it is somebody's when they have made theirs.
+#[tokio::test]
+async fn an_invite_for_an_account_they_had() {
+    let key = std::env::temp_dir().join(format!("porter-{}-inside", std::process::id()));
+    std::fs::write(&key, "k".repeat(64)).unwrap();
+    let mut cfg = example();
+    cfg.inside = Some(crate::config::Inside {
+        listen: "127.0.0.1:1".parse().unwrap(),
+        key_file: key.clone(),
+        groups: vec!["films".into()],
+    });
+    let p = porter_with(cfg).await;
+    std::fs::remove_file(&key).unwrap();
+    let mut o = owner(&p).await;
+    let page = "/people/invite";
+    assert!(!o.see(page).await.body.contains("known_as"), "nothing to choose from");
+    *p.app.accounts.lock().unwrap() = ::inside::Accounts {
+        app: "Films".into(),
+        free: vec!["Old Eva".into()],
+        taken: vec![],
+    };
+    let choose = o.see(page).await.body;
+    assert!(choose.contains("Old Eva") && choose.contains("Their account in Films"));
+    let form = |account, group| {
+        [
+            ("name", "Eva"),
+            (group, "1"),
+            ("days", "7"),
+            ("places", "5"),
+            ("known_as", account),
+        ]
+    };
+    for (account, group) in [("Old Eva", "gives:none"), ("Somebody", "gives:films")] {
+        let r = o.send(page, page, &form(account, group)).await.body;
+        assert!(!r.contains("/join?"), "{account} {group}");
+    }
+    let made = o.send(page, page, &form("Old Eva", "gives:films")).await.body;
+    let link = link_in(&made, "join");
+    let whose = |t: &store::Transaction| {
+        let q = "SELECT name FROM people WHERE known_as = 'Old Eva'";
+        Ok(t.query_row(q, [], |r| r.get::<_, String>(0)).ok())
+    };
+    assert_eq!(p.app.store.change(whose).await.unwrap(), None, "a link is nobody's yet");
+    let code = link.split('=').nth(1).unwrap().to_string();
+    let pw = "a long password";
+    let form = [("code", &code[..]), ("name", "eva"), ("password", pw), ("again", pw)];
+    p.browser(AWAY).send(&link, "/join", &form).await;
+    assert_eq!(p.app.store.change(whose).await.unwrap().as_deref(), Some("eva"));
+    let next = p.browser(AWAY).see(&link).await.status;
+    assert_eq!(next, 404, "for one person only, whatever the places");
 }

@@ -6,10 +6,13 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
-use inside::{AskPassword, KEY, NewDevice, PASS, Pass, Person, open_pass};
+use inside::{Accounts, AskPassword, KEY, NewDevice, PASS, Pass, Person, open_pass};
 use serde::{Deserialize, Serialize};
 
 use crate::call::Neighbour;
+
+/// What porter calls it, in its pages and mails.
+pub const APP: &str = "Jellyfin";
 
 pub struct Porter {
     at: Neighbour,
@@ -35,12 +38,13 @@ impl Porter {
         serde_json::from_slice(&answer).with_context(|| format!("porter's answer to {path}"))
     }
 
-    pub async fn all(&self) -> Result<Vec<Person>> {
-        self.ask("people", &serde_json::json!({})).await
+    /// `accounts`: also tells porter which are free.
+    pub async fn all(&self, accounts: Option<&Accounts>) -> Result<Vec<Person>> {
+        self.ask("people", &accounts).await
     }
 
     pub async fn person(&self, name: &str) -> Result<Option<Person>> {
-        Ok(self.all().await?.into_iter().find(|p| p.name == name))
+        Ok(self.all(None).await?.into_iter().find(|p| p.name == name))
     }
 
     /// Porter counts wrong ones per address and per account; past its limits the answer is no. Says
@@ -55,7 +59,15 @@ impl Porter {
     }
 
     pub async fn new_device(&self, name: &str, ip: IpAddr) -> Result<()> {
-        self.ask("new-device", &NewDevice { name: name.into(), ip }).await
+        self.ask(
+            "new-device",
+            &NewDevice {
+                app: APP.into(),
+                name: name.into(),
+                ip,
+            },
+        )
+        .await
     }
 
     /// The visitor nginx brings, if porter let them in.

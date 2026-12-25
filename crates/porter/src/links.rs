@@ -21,11 +21,13 @@ use web::sign::{self, Sorry, sorry};
 use crate::act::new_link;
 use crate::answer::{Answered, to};
 use crate::app::{Shared, now};
+use crate::enter::refused;
 use crate::letters::Event;
 use crate::owner::opens;
 use crate::visitor::{Asked, Sent, Visit};
 
 fn gone(v: &Visit) -> Response {
+    refused(&v.place(), "a link that does not work");
     let t = |en, es| v.look.lang.t(en, es);
     let text = t(
         "It was used, closed, or is too old. Ask for a new one.",
@@ -64,7 +66,11 @@ pub async fn join_page(v: Visit, Query(q): Query<Asked>) -> Answered {
 /// An address that only guesses at links runs into this before finding one; so does hashing.
 async fn slowly(v: &Visit) -> Result<bool> {
     let (ip, now) = (v.ip, v.now);
-    v.app.store.change(move |t| tries::take_here(t, ip, now)).await
+    let may = v.app.store.change(move |t| tries::take_here(t, ip, now)).await?;
+    if !may {
+        refused(&v.place(), "too many links tried");
+    }
+    Ok(may)
 }
 
 pub async fn join(v: Visit, Form(f): Form<Sent>) -> Answered {
@@ -117,7 +123,7 @@ pub async fn join(v: Visit, Form(f): Form<Sent>) -> Answered {
         };
         let came = invite::accept(t, &code, form, &act.place, act.now)?;
         if let Some(to) = &came.confirm {
-            act.mail_link(t, Purpose::ConfirmEmail, &came.id, to, to)?;
+            act.mail_link(t, Purpose::ConfirmEmail, &came.id, to, std::slice::from_ref(to))?;
         }
         Ok(came)
     };
@@ -164,8 +170,8 @@ pub async fn forgot(v: Visit, Form(f): Form<Sent>) -> Answered {
             // One mail in five minutes, or a stranger could fill the mailbox and undo the link before.
             let lately = |id: &str| link::pending(t, Purpose::NewPassword, id, act.now + DAY - 300);
             match people::for_reset(t, &f.name)? {
-                Some((id, email)) if !lately(&id)? => {
-                    act.mail_link(t, Purpose::NewPassword, &id, "", &email)?;
+                Some((id, to)) if !lately(&id)? => {
+                    act.mail_link(t, Purpose::NewPassword, &id, "", &to)?;
                     act.who = id;
                     act.note(t, Kind::Ways, "asked for a new password")
                 }
@@ -237,26 +243,49 @@ pub async fn reset(v: Visit, Form(f): Form<Sent>) -> Answered {
     }
 }
 
-pub async fn confirm_page(v: Visit, Query(q): Query<Asked>) -> Answered {
-    let v = v.at(format!("/confirm?code={}", web::encode(&q.code)));
-    if !works(&v, Purpose::ConfirmEmail, &q.code).await? {
-        return Ok(gone(&v));
-    }
-    v.ok(pages::confirm(&v.look, &q.code))
+pub async fn confirm_page(v: Visit, q: Query<Asked>) -> Answered {
+    confirm_ask(v, q, Purpose::ConfirmEmail).await
 }
 
-pub async fn confirm(v: Visit, Form(f): Form<Sent>) -> Answered {
-    let v = v.at(format!("/confirm?code={}", web::encode(&f.code)));
-    let a = &v.app;
+pub async fn confirm(v: Visit, f: Form<Sent>) -> Answered {
+    confirmed(v, f, Purpose::ConfirmEmail).await
+}
+
+pub async fn confirm_backup_page(v: Visit, q: Query<Asked>) -> Answered {
+    confirm_ask(v, q, Purpose::ConfirmBackup).await
+}
+
+pub async fn confirm_backup(v: Visit, f: Form<Sent>) -> Answered {
+    confirmed(v, f, Purpose::ConfirmBackup).await
+}
+
+fn confirm_at(p: Purpose) -> &'static str {
+    if p == Purpose::ConfirmBackup {
+        "/confirm-backup"
+    } else {
+        "/confirm"
+    }
+}
+
+async fn confirm_ask(v: Visit, Query(q): Query<Asked>, p: Purpose) -> Answered {
+    let v = v.at(format!("{}?code={}", confirm_at(p), web::encode(&q.code)));
+    if !works(&v, p, &q.code).await? {
+        return Ok(gone(&v));
+    }
+    v.ok(pages::confirm(&v.look, confirm_at(p), &q.code))
+}
+
+async fn confirmed(v: Visit, Form(f): Form<Sent>, p: Purpose) -> Answered {
+    let v = v.at(format!("{}?code={}", confirm_at(p), web::encode(&f.code)));
     if !v.good(&f) {
         return Ok(to(&v.look.here));
     }
     let (place, now) = (v.place(), v.now);
-    match a
-        .store
-        .change(move |t| people::confirm_email(t, &f.code, &place, now))
-        .await
-    {
+    let work = move |t: &Transaction| match p {
+        Purpose::ConfirmBackup => people::backup::confirm(t, &f.code, &place, now),
+        _ => people::confirm_email(t, &f.code, &place, now),
+    };
+    match v.app.store.change(work).await {
         Err(e) if e.downcast_ref::<No>().is_some() => Ok(gone(&v)),
         Err(e) => Err(e.into()),
         Ok(_) => {
@@ -288,15 +317,15 @@ pub async fn lost(v: Visit, Form(f): Form<Sent>) -> Answered {
         let act = v.act();
         let work = move |t: &Transaction| {
             act.still(t)?;
-            let p = people::get(t, &act.who)?;
-            let Some(email) = p.as_ref().and_then(|p| p.sure_email()) else {
+            let to = people::backup::mailboxes(t, &act.who)?;
+            if to.is_empty() {
                 return Ok(());
-            };
+            }
             // Whoever has only the mailbox must not get both factors out of it.
             if people::since_link(t, &act.who, act.now)?.is_some_and(|ago| ago < 7 * DAY) {
                 return Ok(());
             }
-            act.mail_link(t, Purpose::Recover, &act.who, "", email)?;
+            act.mail_link(t, Purpose::Recover, &act.who, "", &to)?;
             act.note(t, Kind::Ways, "asked for a link: lost phone or key")
         };
         a.store.change(work).await?;

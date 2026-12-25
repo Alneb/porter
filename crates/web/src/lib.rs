@@ -11,6 +11,9 @@ pub mod tokens;
 use maud::{DOCTYPE, Markup, html};
 
 pub const STYLE: &str = include_str!("style.css");
+/// A door. The picture is for phones, whose home screens do not take drawings.
+pub const ICON: &str = include_str!("icon.svg");
+pub const ICON_PNG: &[u8] = include_bytes!("icon.png");
 pub const KEYS_JS: &str = include_str!("keys.js");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +111,8 @@ pub fn page(l: &Look, width: Width, title: &str, body: Markup) -> Markup {
                 meta charset="utf-8";
                 meta name="viewport" content="width=device-width, initial-scale=1";
                 title { (title) " · porter" }
+                link rel="icon" href="/icon.svg" type="image/svg+xml";
+                link rel="apple-touch-icon" href="/icon.png";
                 link rel="stylesheet" href="/style.css";
                 script src="/keys.js" defer {}
             }

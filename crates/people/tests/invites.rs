@@ -13,6 +13,8 @@ const OWNER: By = By {
 
 fn new<'a>(email: Option<&'a str>, places: u32, groups: &'a [String]) -> New<'a> {
     New {
+        one_ok: false,
+        known_as: None,
         label: "films",
         email,
         groups,
@@ -101,7 +103,7 @@ async fn by_link_the_address_is_optional_and_not_yet_theirs() {
         let mail = make(t, Purpose::ConfirmEmail, &came.id, "pau@example.net", 50)?;
         assert_eq!(why(try_it(t, || reset(t, mail.expose(), "h", "", 2))), No::Link);
         confirm_email(t, mail.expose(), "", 2)?;
-        assert_eq!(for_reset(t, "pau")?.unwrap().1, "pau@example.net");
+        assert_eq!(for_reset(t, "pau")?.unwrap().1, ["pau@example.net"]);
 
         // The same address by somebody else: never confirmed twice.
         let thief = invite::accept(t, c, form("zoe", Some("pau@example.net")), "", 3)?;

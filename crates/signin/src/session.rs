@@ -32,6 +32,8 @@ pub struct Session {
     pub person: String,
     pub name: String,
     pub groups: Vec<String>,
+    /// Those for which one factor is enough, though the configuration says two.
+    pub eased: Vec<String>,
     pub first_at: i64,
     /// A second factor was given in this session, then.
     pub second_at: Option<i64>,
@@ -200,6 +202,7 @@ fn read(t: &Transaction, which: &str, value: impl store::sqlite::ToSql, now: i64
             person: r.get(1)?,
             name: r.get(2)?,
             groups: Vec::new(),
+            eased: Vec::new(),
             first_at: r.get(3)?,
             second_at: r.get(4)?,
             created: r.get(5)?,
@@ -209,10 +212,15 @@ fn read(t: &Transaction, which: &str, value: impl store::sqlite::ToSql, now: i64
         })
     })?;
     let mut found = found.collect::<Result<Vec<_>, _>>()?;
-    let mut q = t.prepare_cached("SELECT name FROM groups WHERE person = ?1 ORDER BY name")?;
+    let mut q = t.prepare_cached("SELECT name, one_ok FROM groups WHERE person = ?1 ORDER BY name")?;
     for s in &mut found {
-        let g = q.query_map([&s.person], |r| r.get(0))?;
-        s.groups = g.collect::<Result<_, _>>()?;
+        for g in q.query_map([&s.person], |r| Ok((r.get(0)?, r.get(1)?)))? {
+            let (name, one_ok): (String, bool) = g?;
+            if one_ok {
+                s.eased.push(name.clone());
+            }
+            s.groups.push(name);
+        }
     }
     Ok(found)
 }
@@ -350,7 +358,7 @@ pub(crate) mod tests {
                 "INSERT INTO people (id, name, state, created) VALUES (?1, 'ana', 'active', 0)",
                 [&id],
             )?;
-            t.execute("INSERT INTO groups VALUES (?1, 'user')", [&id])?;
+            t.execute("INSERT INTO groups (person, name) VALUES (?1, 'user')", [&id])?;
             Ok(())
         })
         .await

@@ -9,6 +9,8 @@ switching at home asks for nothing.
 - Changing this asks for a fresh proof first, even at home: a key or code from who has one, the password otherwise.
 - **Set in the server's configuration**: `switching.always_key`, accounts that always ask for a key, at home too, whatever
   their own page says. `["admin"]` unless changed; empty makes admin like the others. Their page shows the choice as fixed, and why.
+  `switching.remember`: seconds after a key or code in which they ask for nothing, in that browser only. 0, every time, unless changed.
+  Switching does not make it last longer. Changing something important still asks again.
 - Switching never raises what an account has proved. PIN tries are counted per account. A parked session keeps its own end, and ends with a
   pause or a new password.
 

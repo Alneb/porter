@@ -368,7 +368,7 @@ impl From {
             params![id, name, email, email.is_some() && !shared, u.password, now, state],
         )?;
         for g in &u.groups {
-            t.execute("INSERT OR IGNORE INTO groups VALUES (?1, ?2)", [&id, g])?;
+            t.execute("INSERT OR IGNORE INTO groups (person, name) VALUES (?1, ?2)", [&id, g])?;
         }
         for (field, value) in u.about(name) {
             let kind = FIELDS.iter().find(|(f, _)| *f == field).map(|(_, k)| *k);

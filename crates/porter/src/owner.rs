@@ -63,12 +63,25 @@ pub fn opens(a: &App, groups: &[String]) -> Vec<String> {
     given.map(|g| g.name.clone()).collect()
 }
 
-/// Everybody who came by an invite is managed here; the others are in the configuration.
+/// Who came by an invite is managed here. The others are in the configuration: here only what else they may open.
 fn shown(a: &App, t: &Transaction, p: people::Person, now: i64) -> Result<pages::Person> {
     let q = "SELECT invite IS NOT NULL FROM people WHERE id = ?1";
     let guest = t.query_row(q, [&p.id], |r| r.get(0))?;
+    let name = |g: &String| {
+        let known = a.cfg.gives.iter().find(|o| o.group == *g);
+        known.map_or_else(|| g.clone(), |o| o.name.clone())
+    };
+    let given = |g: &String| a.cfg.gives.iter().any(|o| o.group == *g);
+    let (ticked, set): (Vec<_>, Vec<_>) = p
+        .groups
+        .iter()
+        .cloned()
+        .partition(|g| given(g) && !p.listed.contains(g));
     Ok(pages::Person {
-        opens: opens(a, &p.groups),
+        opens: opens(a, &ticked),
+        set: set.iter().map(name).collect(),
+        one_ok: !p.eased.is_empty(),
+        known_as: p.known_as,
         sessions: session::of(t, &p.id, now)?.len(),
         guest,
         owner: p.groups.contains(&a.cfg.owner_group),
@@ -102,20 +115,86 @@ pub async fn list(Owner(v): Owner) -> Answered {
     v.ok(pages::list(&v.look, &all, &invites))
 }
 
-async fn person(v: &Visit, id: &str) -> Result<Option<(pages::Person, Vec<String>)>> {
+struct Groups {
+    all: Vec<String>,
+    /// Of these, those the configuration gives.
+    listed: Vec<String>,
+}
+
+async fn person(v: &Visit, id: &str) -> Result<Option<(pages::Person, Groups)>> {
     let (app, id, now) = (v.app.clone(), id.to_string(), v.now);
     let work = move |t: &Transaction| {
         let Some(p) = people::get(t, &id)?.filter(|p| p.state != State::Removed) else {
             return Ok(None);
         };
-        let groups = p.groups.clone();
+        let groups = Groups {
+            all: p.groups.clone(),
+            listed: p.listed.clone(),
+        };
         Ok(Some((shown(&app, t, p, now)?, groups)))
     };
     v.app.store.change(work).await
 }
 
-fn gives(a: &App) -> Vec<(String, String)> {
-    a.cfg.gives.iter().map(|g| (g.group.clone(), g.name.clone())).collect()
+fn offer<'a>(a: &App, gives: &'a [pages::Give<'a>], accounts: Option<&'a pages::Accounts>) -> pages::Offer<'a> {
+    pages::Offer {
+        gives,
+        accounts,
+        mail: a.cfg.mail.is_some(),
+    }
+}
+
+/// The accounts in the helper's app to choose from for `p` (nobody yet: an invite). None: there is no choice.
+fn choice(a: &App, p: Option<&pages::Person>) -> Option<pages::Accounts> {
+    let said = a.accounts.lock().ok()?;
+    if p.is_some_and(|p| p.owner || said.taken.contains(&p.name)) {
+        return None;
+    }
+    let mut free = said.free.clone();
+    // Chosen, but not signed in with yet.
+    if let Some(k) = p.and_then(|p| p.known_as.clone())
+        && !free.contains(&k)
+    {
+        free.push(k);
+    }
+    let app = said.app.clone();
+    (!free.is_empty()).then_some(pages::Accounts { app, free })
+}
+
+/// `Err`: not one of those, or without anything for them to see there.
+fn known_as(a: &App, f: &Sent, p: Option<&pages::Person>) -> std::result::Result<Option<String>, ()> {
+    if f.known_as.is_empty() {
+        return Ok(None);
+    }
+    let there = a
+        .cfg
+        .inside
+        .as_ref()
+        .is_some_and(|i| f.gives().iter().any(|g| i.groups.contains(g)));
+    let known = choice(a, p).is_some_and(|c| c.free.contains(&f.known_as));
+    if there && known {
+        Ok(Some(f.known_as.clone()))
+    } else {
+        Err(())
+    }
+}
+
+fn no_account(v: &Visit) -> &'static str {
+    v.look.lang.t(
+        "To link the account they had, tick something of that app too. The account must still be free.",
+        "Para enlazar la cuenta que ya tenían, marca también algo de esa app. La cuenta debe seguir libre.",
+    )
+}
+
+/// `listed`: what somebody has from the configuration is not a tick for them.
+fn gives<'a>(a: &'a App, listed: &[String]) -> Vec<pages::Give<'a>> {
+    let free = a.cfg.gives.iter().filter(|g| !listed.contains(&g.group));
+    let all = free.map(|g| pages::Give {
+        group: &g.group,
+        name: &g.name,
+        about: &g.about,
+    });
+    all.collect()
 }
 
 pub async fn one(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
@@ -127,9 +206,8 @@ pub async fn one(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
             v.ok(pages::one(
                 &v.look,
                 &p,
-                &has,
-                &gives(a),
-                a.cfg.mail.is_some(),
+                &has.all,
+                &offer(a, &gives(a, &has.listed), choice(a, Some(&p)).as_ref()),
                 &until,
                 None,
             ))
@@ -234,42 +312,58 @@ fn until(text: &str, now: i64) -> Option<Option<i64>> {
 }
 
 pub async fn set_opens(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let v = v.at(page_of(&f));
     let a = &v.app;
-    let Some(end) = until(&f.until, v.now) else {
-        let v = v.at(page_of(&f));
-        let Some((p, _)) = person(&v, &f.id).await? else {
-            return Ok(to("/people"));
-        };
-        let say = Some(past(&v));
-        let page = pages::one(
-            &v.look,
-            &p,
-            &f.gives(),
-            &gives(&v.app),
-            v.app.cfg.mail.is_some(),
-            &f.until,
-            say,
-        );
-        return Ok(v.show(true, page));
+    let Some((p, has)) = person(&v, &f.id).await? else {
+        return Ok(to("/people"));
     };
+    let (end, account) = match (until(&f.until, v.now), known_as(a, &f, Some(&p))) {
+        (Some(end), Ok(account)) => (end, account),
+        (end, _) => {
+            let say = if end.is_none() { past(&v) } else { no_account(&v) };
+            let page = pages::one(
+                &v.look,
+                &p,
+                &f.gives(),
+                &offer(a, &gives(a, &has.listed), choice(a, Some(&p)).as_ref()),
+                &f.until,
+                Some(say),
+            );
+            return Ok(v.show(true, page));
+        }
+    };
+    let may_choose = choice(a, Some(&p)).is_some();
     let given: Vec<(String, bool)> = a
         .cfg
         .gives
         .iter()
         .map(|g| (g.group.clone(), f.gives().contains(&g.group)))
         .collect();
+    let (owners, one_ok) = (a.cfg.owner_group.clone(), !f.one_ok.is_empty());
     let work = move |t: &Transaction, by: By, id: &str, now| {
-        is_guest(t, id)?;
-        // Only groups the pages may give: any other the person has stays as it is.
-        for (group, on) in &given {
-            let q = if *on {
-                "INSERT OR IGNORE INTO groups VALUES (?1, ?2)"
-            } else {
-                "DELETE FROM groups WHERE person = ?1 AND name = ?2"
-            };
-            t.execute(q, [id, group])?;
+        let p = people::get(t, id)?.ok_or(No::Person)?;
+        if p.state == State::Removed || p.groups.contains(&owners) {
+            return Err(No::Person.into());
         }
-        t.execute("UPDATE people SET until = ?2 WHERE id = ?1", params![id, end])?;
+        let guest = is_guest(t, id).is_ok();
+        // Only groups the pages may give, and not where the configuration does: any other stays as it is.
+        for (group, on) in &given {
+            if p.listed.contains(group) {
+                continue;
+            }
+            t.execute("DELETE FROM groups WHERE person = ?1 AND name = ?2", [id, group])?;
+            if *on {
+                let q = "INSERT INTO groups (person, name, one_ok) VALUES (?1, ?2, ?3)";
+                t.execute(q, params![id, group, one_ok])?;
+            }
+        }
+        // How long somebody in the configuration stays is said there.
+        if guest {
+            t.execute("UPDATE people SET until = ?2 WHERE id = ?1", params![id, end])?;
+        }
+        if may_choose {
+            t.execute("UPDATE people SET known_as = ?2 WHERE id = ?1", params![id, account])?;
+        }
         note(
             t,
             now,
@@ -290,7 +384,7 @@ async fn send_link(v: Visit, f: Sent, p: Purpose, what: (&str, &str)) -> Answere
         .await?
         .filter(|(p, _)| v.good(&f) && p.state == State::Active.name());
     // For an owner's account: with "forgot", or on the server. An open browser must not be enough (4).
-    let found = found.filter(|(_, g)| !g.contains(&a.cfg.owner_group));
+    let found = found.filter(|(_, g)| !g.all.contains(&a.cfg.owner_group));
     let Some((who, _)) = found else {
         return Ok(to("/people"));
     };
@@ -341,8 +435,7 @@ pub async fn invite_page(Owner(v): Owner) -> Answered {
     let a = &v.app;
     v.ok(pages::invite(
         &v.look,
-        &gives(a),
-        a.cfg.mail.is_some(),
+        &offer(a, &gives(a, &[]), choice(a, None).as_ref()),
         &Inviting::default(),
         None,
     ))
@@ -359,9 +452,16 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         days: f.days.clone(),
         until: f.until.clone(),
         wait: !f.wait.is_empty(),
+        one_ok: !f.one_ok.is_empty(),
+        known_as: f.known_as.clone(),
     };
     let again = |say| {
-        let page = pages::invite(&v.look, &gives(a), a.cfg.mail.is_some(), &typed, Some(say));
+        let page = pages::invite(
+            &v.look,
+            &offer(a, &gives(a, &[]), choice(a, None).as_ref()),
+            &typed,
+            Some(say),
+        );
         Ok(v.page(StatusCode::FORBIDDEN, page))
     };
     if !v.good(&f) {
@@ -372,6 +472,9 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
     }
     let Some(end) = until(&f.until, v.now) else {
         return again(past(&v));
+    };
+    let Ok(account) = known_as(a, &f, None) else {
+        return again(no_account(&v));
     };
     let may: Vec<String> = a.cfg.gives.iter().map(|g| g.group.clone()).collect();
     let (act, by) = (v.act(), v.name());
@@ -384,6 +487,8 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
             label: f.name.trim(),
             email,
             groups: &gives,
+            one_ok: !f.one_ok.is_empty(),
+            known_as: account.as_deref(),
             places: f.places.parse().unwrap_or(1),
             ask: !f.wait.is_empty(),
             person_until: end,

@@ -11,7 +11,7 @@ pub struct Letter {
 
 /// What somebody is told about, so that a stranger in their account does not stay unnoticed.
 #[derive(Debug, Clone, Copy)]
-pub enum Event {
+pub enum Event<'a> {
     NewPassword,
     NewKey,
     KeyGone,
@@ -19,12 +19,15 @@ pub enum Event {
     Recovered,
     NewDevice,
     NewEmail,
+    NewBackup,
+    BackupGone,
     NewCodes,
     CodesGone,
-    NewJellyfin,
+    /// On a new device, in a helper's app of this name.
+    InApp(&'a str),
 }
 
-pub fn warning(e: Event, l: Lang, name: &str, place: &str, origin: &str) -> Letter {
+pub fn warning(e: Event<'_>, l: Lang, name: &str, place: &str, origin: &str) -> Letter {
     let what = match e {
         Event::NewPassword => l.t("The password was changed.", "Se ha cambiado la contraseña."),
         Event::NewKey => l.t("A key was added.", "Se ha añadido una llave."),
@@ -38,6 +41,11 @@ pub fn warning(e: Event, l: Lang, name: &str, place: &str, origin: &str) -> Lett
             "Somebody asked to change the email of the account.",
             "Alguien ha pedido cambiar el correo de la cuenta.",
         ),
+        Event::NewBackup => l.t(
+            "Somebody asked to add a backup email to the account.",
+            "Alguien ha pedido añadir un correo de respaldo a la cuenta.",
+        ),
+        Event::BackupGone => l.t("A backup email was removed.", "Se ha quitado un correo de respaldo."),
         Event::NewCodes => l.t(
             "Codes from an app were set up.",
             "Se han configurado códigos de una app.",
@@ -46,10 +54,10 @@ pub fn warning(e: Event, l: Lang, name: &str, place: &str, origin: &str) -> Lett
             "Codes from an app were removed.",
             "Se han quitado los códigos de una app.",
         ),
-        Event::NewJellyfin => l.t(
-            "Somebody signed in to Jellyfin with the account, on a new device.",
-            "Alguien ha entrado en Jellyfin con la cuenta, en un dispositivo nuevo.",
-        ),
+        Event::InApp(app) => match l {
+            Lang::En => &format!("Somebody signed in to {app} with the account, on a new device."),
+            Lang::Es => &format!("Alguien ha entrado en {app} con la cuenta, en un dispositivo nuevo."),
+        },
         Event::NewDevice => l.t(
             "Somebody signed in with the password from a browser not seen before.",
             "Alguien ha entrado con la contraseña desde un navegador nuevo.",
@@ -81,6 +89,17 @@ pub fn with_link(p: Purpose, l: Lang, link: &str) -> Letter {
             l.t(
                 "Is this your email? Say so here, and it can be used if you forget your password:",
                 "¿Es este tu correo? Dilo aquí y servirá si olvidas tu contraseña:",
+            ),
+            l.t(
+                "Not you? Then ignore this mail.",
+                "¿No eras tú? Ignora este correo.",
+            ),
+        ),
+        Purpose::ConfirmBackup => (
+            l.t("Your backup email", "Tu correo de respaldo"),
+            l.t(
+                "Somebody wants to use this address in case they lose their password. Is it you? Say so here:",
+                "Alguien quiere usar esta dirección por si pierde su contraseña. ¿Eres tú? Dilo aquí:",
             ),
             l.t(
                 "Not you? Then ignore this mail.",

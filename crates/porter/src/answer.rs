@@ -67,7 +67,7 @@ pub fn finish(mut r: Response, domain: &str) -> Response {
     r
 }
 
-pub fn asset(kind: &'static str, body: &'static str) -> Response {
+pub fn asset(kind: &'static str, body: &'static [u8]) -> Response {
     let h = [
         ("content-type", kind),
         ("cache-control", "public, max-age=300"),

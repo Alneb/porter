@@ -115,7 +115,7 @@ async fn guest(m: &Me) -> Result<bool> {
 /// outlives everything porter knows of it, so whether they are signed in there is anybody's guess.
 fn apps(m: &Me) -> (Vec<String>, Vec<String>) {
     let all = m.v.app.openid.iter().flat_map(|o| &o.clients);
-    let theirs = all.filter(|c| c.may(&m.s.groups).is_some());
+    let theirs = all.filter(|c| c.may(&m.s.groups, &[]).is_some());
     let (told, stay): (Vec<_>, Vec<_>) = theirs.partition(|c| c.logout.is_some());
     let names = |all: Vec<&oidc::Client>| all.into_iter().map(|c| c.name.clone()).collect();
     (names(told), names(stay))
@@ -234,6 +234,7 @@ async fn ways(m: &Me, wrong: bool, say: Option<Say>) -> Answered {
         not_home,
         may_add: m.may_add().await?,
         always_key: m.v.app.cfg.switching.always_key.contains(&m.s.name),
+        remember: m.v.app.cfg.switching.remember,
     };
     Ok(m.v.show(wrong, me::ways(&m.v.look, &w, say)))
 }
@@ -408,10 +409,18 @@ pub async fn switching(m: Me, Form(f): Form<Sent>) -> Answered {
 
 /// Where a fresh proof may lead: nowhere but these.
 fn then(rd: &str) -> &'static str {
-    ["/password/new", "/email", "/codes", "/tokens/new", "/leave"]
-        .into_iter()
-        .find(|p| *p == rd)
-        .unwrap_or("/password")
+    [
+        "/password/new",
+        "/email",
+        "/email/backup",
+        "/about",
+        "/codes",
+        "/tokens/new",
+        "/leave",
+    ]
+    .into_iter()
+    .find(|p| *p == rd)
+    .unwrap_or("/password")
 }
 
 fn ask_again(m: &Me, rd: &str, say: Option<Say>) -> Response {

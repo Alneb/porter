@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! People written in the configuration. Their groups follow it at every start. Email and password
+//! People written in the configuration. Their groups follow it at every start, except those the owner gives in the pages. Email and password
 //! there are the first ones only: afterwards people change their own.
 
 use anyhow::{Context, Result, bail};
@@ -44,10 +44,11 @@ pub fn check(all: &[Listed]) -> Result<()> {
     Ok(())
 }
 
-/// At start: makes who is missing, sets the groups, and pauses who was listed and is not any more.
-pub fn follow(t: &Transaction, all: &[Listed], now: i64) -> Result<()> {
+/// At start: makes who is missing, sets the groups, and pauses who was listed and is not any more. `gives`: the
+/// groups of the pages, left as they are.
+pub fn follow(t: &Transaction, all: &[Listed], gives: &[String], now: i64) -> Result<()> {
     for p in all {
-        one(t, p, now).with_context(|| format!("people: {}", p.name))?;
+        one(t, p, gives, now).with_context(|| format!("people: {}", p.name))?;
     }
     let mut q = t.prepare("SELECT id, name FROM people WHERE listed = ?1")?;
     let had = q.query_map([LISTED], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -71,7 +72,7 @@ pub fn follow(t: &Transaction, all: &[Listed], now: i64) -> Result<()> {
     Ok(())
 }
 
-fn one(t: &Transaction, p: &Listed, now: i64) -> Result<()> {
+fn one(t: &Transaction, p: &Listed, gives: &[String], now: i64) -> Result<()> {
     let q = "SELECT id, state, listed, invite IS NOT NULL FROM people WHERE name = ?1";
     let found = t.query_row(q, [&p.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)));
     let found: Option<(String, State, i64, bool)> = found.optional()?;
@@ -105,9 +106,20 @@ fn one(t: &Transaction, p: &Listed, now: i64) -> Result<()> {
             id
         }
     };
-    t.execute("DELETE FROM groups WHERE person = ?1", [&id])?;
+    t.execute("DELETE FROM groups WHERE person = ?1 AND listed", [&id])?;
+    // Ticked in the pages, and no longer something to tick.
+    let mut has = t.prepare("SELECT name FROM groups WHERE person = ?1")?;
+    let has = has
+        .query_map([&id], |r| r.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    for g in has.iter().filter(|g| !gives.contains(g)) {
+        t.execute("DELETE FROM groups WHERE person = ?1 AND name = ?2", [&id, g])?;
+    }
     for g in &p.groups {
-        t.execute("INSERT OR IGNORE INTO groups VALUES (?1, ?2)", [&id, g])?;
+        // Also ticked: the configuration counts, and asks what it asks.
+        let q = "INSERT INTO groups (person, name, listed) VALUES (?1, ?2, 1)
+                 ON CONFLICT (person, name) DO UPDATE SET listed = 1, one_ok = 0";
+        t.execute(q, [&id, g])?;
     }
     Ok(())
 }
@@ -134,23 +146,43 @@ mod tests {
             (p.id, p.state, p.groups, p.email_ok)
         };
         s.change(move |t| {
-            follow(t, &[ana(&["admin"])], 1)?;
+            follow(t, &[ana(&["admin"])], &[], 1)?;
             let (id, state, groups, ok) = of(t);
             assert!(state == State::Active && groups == ["admin"] && ok);
             // Their own email stays; the groups follow.
             t.execute("UPDATE people SET email = 'new@example.net'", [])?;
-            follow(t, &[ana(&["user"])], 2)?;
+            follow(t, &[ana(&["user"])], &[], 2)?;
             assert_eq!(of(t), (id.clone(), State::Active, vec!["user".into()], true));
             assert_eq!(crate::all(t)?[0].email.as_deref(), Some("new@example.net"));
             // Paused by hand: a start does not undo it.
             t.execute("UPDATE people SET state = 'paused'", [])?;
-            follow(t, &[ana(&["user"])], 3)?;
+            follow(t, &[ana(&["user"])], &[], 3)?;
             assert_eq!(of(t).1, State::Paused);
             t.execute("UPDATE people SET state = 'active'", [])?;
-            follow(t, &[], 4)?;
+            follow(t, &[], &[], 4)?;
             assert_eq!(of(t).1, State::Paused);
-            follow(t, &[ana(&["user"])], 5)?;
-            assert_eq!((of(t).0, of(t).1), (id, State::Active));
+            follow(t, &[ana(&["user"])], &[], 5)?;
+            assert_eq!((of(t).0, of(t).1), (id.clone(), State::Active));
+            // What the owner ticked stays, until it is no longer something to tick.
+            t.execute("INSERT INTO groups (person, name) VALUES (?1, 'films')", [&id])?;
+            follow(t, &[ana(&["user"])], &["films".into()], 6)?;
+            assert_eq!(of(t).2, ["films", "user"]);
+            follow(t, &[ana(&["user"])], &[], 7)?;
+            assert_eq!(of(t).2, ["user"]);
+            // In both places: the configuration counts, and only it takes the group away.
+            t.execute(
+                "INSERT INTO groups (person, name, one_ok) VALUES (?1, 'films', 1)",
+                [&id],
+            )?;
+            let films = ["films".to_string()];
+            follow(t, &[ana(&["films"])], &films, 8)?;
+            let p = crate::all(t)?.remove(0);
+            assert_eq!(
+                (&p.groups[..], &p.listed[..], p.eased.len()),
+                (&films[..], &films[..], 0)
+            );
+            follow(t, &[ana(&["user"])], &films, 9)?;
+            assert_eq!(of(t).2, ["user"]);
             Ok(())
         })
         .await
@@ -163,7 +195,7 @@ mod tests {
         let work = |t: &Transaction| {
             let q = "INSERT INTO people (id, name, state, invite, created) VALUES ('g', 'ana', 'active', 'i', 0)";
             t.execute(q, [])?;
-            follow(t, &[ana(&["admin"])], 1)
+            follow(t, &[ana(&["admin"])], &[], 1)
         };
         assert!(s.change(work).await.is_err());
     }

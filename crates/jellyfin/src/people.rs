@@ -10,12 +10,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
-use inside::Person;
+use inside::{Accounts, Person};
 use serde::{Deserialize, Serialize};
 
 use crate::config::People as Settings;
 use crate::jellyfin::{Jellyfin, User};
-use crate::porter::Porter;
+use crate::porter::{APP, Porter};
 use crate::state::State;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +35,9 @@ struct Link {
     /// The last sign-out everywhere that was followed.
     #[serde(default)]
     out_at: i64,
+    /// Its name in Jellyfin, when it was there before and has another than its person.
+    #[serde(default)]
+    known_as: Option<String>,
 }
 
 pub struct People {
@@ -46,6 +49,10 @@ pub struct People {
     begun: PathBuf,
     /// Two first sign-ins at once must not make two accounts.
     making: tokio::sync::Mutex<()>,
+    /// Jellyfin accounts the configuration gives to somebody.
+    listed: Vec<String>,
+    /// Who could not be linked, and why.
+    not_linked: Mutex<BTreeMap<String, String>>,
 }
 
 pub enum Entry {
@@ -56,7 +63,7 @@ pub enum Entry {
 }
 
 impl People {
-    pub fn open(cfg: Settings, state_file: &std::path::Path, porter: Arc<Porter>) -> Result<Self> {
+    pub fn open(cfg: Settings, state_file: &std::path::Path, porter: Arc<Porter>, listed: Vec<String>) -> Result<Self> {
         let file = state_file.with_extension("people.json");
         Ok(People {
             porter,
@@ -64,6 +71,8 @@ impl People {
             begun: state_file.with_extension("begun.json"),
             file,
             making: tokio::sync::Mutex::default(),
+            not_linked: Mutex::default(),
+            listed: listed.iter().map(|n| n.to_lowercase()).collect(),
             cfg,
         })
     }
@@ -121,13 +130,22 @@ impl People {
             }
         };
         let Some(p) = person.filter(|p| self.in_a_group(p)) else {
-            return Ok(match self.link(&name) {
-                Some(_) => Entry::Refused("no longer for Jellyfin"),
-                None => Entry::Unknown,
+            // Under the old name its old password would still work, past porter.
+            let links = self.links.lock().map_err(|_| anyhow::anyhow!("links lock"))?;
+            return Ok(if links.values().any(|l| l.known_as.as_ref() == Some(&name)) {
+                Entry::Refused("this account belongs to somebody with another name at porter")
+            } else if links.contains_key(&name) {
+                Entry::Refused("no longer for Jellyfin")
+            } else {
+                Entry::Unknown
             });
         };
         // A name Jellyfin had first stays its owner's: they go on with their Jellyfin password.
-        if self.link(&p.name).is_none() && !self.has_begun(&p.name)? && self.unlinked(jf).await?.contains(&p.name) {
+        if self.link(&p.name).is_none()
+            && p.known_as.is_none()
+            && !self.has_begun(&p.name)?
+            && self.unlinked(jf).await?.contains(&p.name)
+        {
             tracing::warn!(user = p.name, "at porter and, not linked, in Jellyfin");
             return Ok(Entry::Unknown);
         }
@@ -174,6 +192,18 @@ impl People {
                 }
                 None => return Ok(Entry::Refused("their Jellyfin account was deleted")),
             },
+            None if p.known_as.is_some() => {
+                let known = p.known_as.as_deref().unwrap_or_default().to_lowercase();
+                let free = self.free(&all)?;
+                match all.into_iter().find(|u| u.name.to_lowercase() == known) {
+                    Some(u) if free.contains(&u.name) => self.made(jf, p, guest, devices, u, false).await?,
+                    _ => {
+                        return Ok(Entry::Refused(
+                            "the Jellyfin account chosen for them is not free, or gone",
+                        ));
+                    }
+                }
+            }
             None => match all.into_iter().find(|u| u.name.to_lowercase() == p.name) {
                 // Made by us, but the answer never came.
                 Some(u) if !u.policy.is_administrator && self.has_begun(&p.name)? => {
@@ -239,6 +269,7 @@ impl People {
             unfinished: true,
             libraries: Vec::new(),
             out_at: p.out_at,
+            known_as: Some(user.name.to_lowercase()).filter(|n| *n != p.name),
         };
         // Remembered before anything else can fail: the next sign-in goes on from here.
         self.save(&p.name, l.clone())?;
@@ -359,15 +390,42 @@ impl People {
     /// Every minute: whoever was paused in porter is disabled in Jellyfin, which also
     /// ends what they have open; and the other way round.
     pub async fn follow(&self, jf: &Jellyfin, state: &State) -> Result<()> {
+        let people = self.follow_links(jf, state).await?;
+        // Now that they exist at porter: the account chosen for them becomes theirs.
+        let waits = |p: &Person| p.known_as.is_some() && self.may_watch(p) && self.link(&p.name).is_none();
+        let mut failed = BTreeMap::new();
+        for p in people.into_iter().filter(waits) {
+            // One that fails must not keep the others waiting.
+            let why = match self.admit(jf, state, &p.name).await {
+                Ok(Entry::Refused(why)) => why.to_string(),
+                Ok(_) => continue,
+                Err(e) => format!("{e:#}"),
+            };
+            failed.insert(p.name, why);
+        }
+        // Said when it is new, not every minute.
+        if let Ok(mut told) = self.not_linked.lock() {
+            for (name, why) in failed.iter().filter(|(n, w)| told.get(*n) != Some(w)) {
+                tracing::warn!(user = name, "not linked: {why}");
+            }
+            *told = failed;
+        }
+        Ok(())
+    }
+
+    async fn follow_links(&self, jf: &Jellyfin, state: &State) -> Result<Vec<Person>> {
         // Before asking: somebody let in meanwhile must not be judged by an older list.
         let _one = self.making.lock().await;
         let links = self.links.lock().map(|m| m.clone()).unwrap_or_default();
-        if links.is_empty() {
-            return Ok(());
-        }
+        let users = jf.users().await?;
+        let accounts = Accounts {
+            app: APP.into(),
+            free: self.free(&users)?,
+            taken: links.keys().cloned().collect(),
+        };
         // Nobody at all is an answer too: the last one may have been removed.
-        let people = self.porter.all().await?;
-        let users: HashMap<_, _> = jf.users().await?.into_iter().map(|u| (u.id.clone(), u)).collect();
+        let people = self.porter.all(Some(&accounts)).await?;
+        let users: HashMap<_, _> = users.into_iter().map(|u| (u.id.clone(), u)).collect();
         for (name, l) in links {
             let Some(u) = users.get(&l.id).filter(|u| !u.policy.is_administrator) else {
                 continue;
@@ -404,7 +462,7 @@ impl People {
                 state.remove_user(&l.id);
             }
         }
-        Ok(())
+        Ok(people)
     }
 
     /// Lower case names of Jellyfin's accounts without a link.
@@ -414,6 +472,16 @@ impl People {
         let free = |u: &&User| !m.values().any(|l| l.id == u.id);
         let names = users.iter().filter(free).map(|u| u.name.to_lowercase());
         Ok(names.collect())
+    }
+
+    /// Jellyfin's accounts, by name there, that may be given to one of porter's people.
+    fn free(&self, users: &[User]) -> Result<Vec<String>> {
+        let m = self.links.lock().map_err(|_| anyhow::anyhow!("links lock"))?;
+        let free = users.iter().filter(|u| {
+            let listed = self.listed.contains(&u.name.to_lowercase());
+            !u.policy.is_administrator && !listed && !m.values().any(|l| l.id == u.id)
+        });
+        Ok(free.map(|u| u.name.clone()).collect())
     }
 
     /// How many devices this Jellyfin user may have, when they come from porter.

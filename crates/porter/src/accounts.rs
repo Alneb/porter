@@ -18,9 +18,12 @@ use crate::enter::{has, key_failed, pin_right};
 use crate::visitor::{Asked, Sent, Visit};
 
 /// What switching to this account asks for, from here (docs/SWITCHING.md).
-pub fn asks(a: &App, t: &Transaction, s: &Session, ip: IpAddr) -> Result<(Asks, Option<String>)> {
-    if a.cfg.switching.always_key.contains(&s.name) {
-        return Ok((Asks::Key, None));
+pub fn asks(a: &App, t: &Transaction, s: &Session, ip: IpAddr, now: i64) -> Result<(Asks, Option<String>)> {
+    let set = &a.cfg.switching;
+    if set.always_key.contains(&s.name) {
+        // Counted from the proof itself: switching without one does not make it last longer.
+        let lately = s.second_at.is_some_and(|at| now - at < set.remember);
+        return Ok((if lately { Asks::Nothing } else { Asks::Key }, None));
     }
     let q = "SELECT ask, pin, not_home FROM switching WHERE person = ?1";
     let row: Option<(String, Option<String>, bool)> = t
@@ -48,7 +51,7 @@ pub async fn all_accounts(v: &Visit) -> Result<Vec<Other>> {
     let current = v.session.as_ref().map(|s| s.id.clone());
     let work = move |t: &Transaction| {
         let all = session::accounts(t, &main, now)?.into_iter().map(|s| {
-            let (asks, pin) = asks(&a, t, &s, ip)?;
+            let (asks, pin) = asks(&a, t, &s, ip, now)?;
             let account = Account {
                 id: s.id.clone(),
                 name: s.name.clone(),
@@ -182,11 +185,20 @@ pub async fn forget(v: Visit, Form(f): Form<Sent>) -> Answered {
     Ok(to("/accounts"))
 }
 
+/// Where Authelia's `/logout` was: apps and bookmarks lead here. It only asks, or any site could sign people out.
+pub async fn logout(v: Visit) -> Answered {
+    let v = v.at("/logout");
+    if v.main.is_none() {
+        return Ok(to("/signin"));
+    }
+    v.ok(sign::signout(&v.look, false))
+}
+
 pub async fn signout(v: Visit, Form(f): Form<Sent>) -> Answered {
     let a = &v.app;
     if v.session.is_some() && !v.good(&f) {
         // From an old page. Said, or they would leave believing they are out.
-        return Ok(v.show(true, sign::signout(&v.look)));
+        return Ok(v.show(true, sign::signout(&v.look, true)));
     }
     let mut r = to("/signin");
     if let Some(main) = v.main.clone().filter(|_| v.good(&f)) {

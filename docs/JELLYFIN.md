@@ -13,7 +13,8 @@ Jellyfin's own API description; **a route it does not name needs a token**.
 
 | Kind | Examples | Needs |
 |---|---|---|
-| open | web client files, `/System/Info/Public`, Quick Connect's start | nothing |
+| open | the web client's files | nothing |
+| own | what apps ask before signing in: `/System/Info/Public`, `/Branding/*`, Quick Connect's start | nothing: the gate answers, from a copy it renews every minute, or with a request of its own made from checked parts |
 | media | pictures, streams, subtitles (Jellyfin serves these to anyone) | a known token, or a lease |
 | user | everything else | a known token |
 | admin | users, keys, settings, logs, plugins | a known token **and** an address in `admin_networks` (or `api_key_networks`: scripts administer with their key) |
@@ -59,7 +60,9 @@ to list one fails closed. 20 failures from one address stop it for 15 minutes.
 
 With `[people]`, members of the listed groups sign in with porter's name and password, typed into the app or by
 Quick Connect, and get a Jellyfin account with only their libraries at the first sign-in. Whoever is paused in porter is
-disabled in Jellyfin within a minute; "Sign out everywhere" ends their devices as fast, and kills a one-time code made before it. An account in `[[accounts]]`, or one Jellyfin had first, keeps its devices. A name Jellyfin already has stays its owner's. A new device is told to its person
+disabled in Jellyfin within a minute; "Sign out everywhere" ends their devices as fast, and kills a one-time code made before it. An account in `[[accounts]]`, or one Jellyfin had first, keeps its devices. A name Jellyfin already has stays its owner's. The owner may choose, on an invite or on a
+person's page, an account that Jellyfin had before (never an administrator's or one in `[[accounts]]`): it is linked once the person exists in porter, sees
+only their libraries from then on, keeps what was watched, and its old password no longer works here. A new device is told to its person
 by mail. The gate asks porter on its inner address (`inside.rs`), with a key; it never sees the database.
 A password alone is enough here, also for people with a second factor: list an account with `password = "never"` to stop that.
 
@@ -102,8 +105,8 @@ to another site cannot come back. Nothing about access depends on it.
        proxy_set_header X-Real-IP $remote_addr;
        proxy_pass http://gate:8092;
    }
-   # Signing in, and the list of names. Past the gate, it would not know the token afterwards.
-   location ~* ^/+((emby|mediabrowser)/+)?users/+(authenticatebyname|authenticatewithquickconnect|public)/*$ {
+   # Signing in, and what apps ask before it: the gate answers, and refuses these on any other way.
+   location ~* "^/+((emby|mediabrowser)/+)?(users/+(authenticatebyname|authenticatewithquickconnect|public)|system/+(info/+public|ping)|branding/+(configuration|css|css\.css|splashscreen)|getutctime|quickconnect/+(enabled|initiate|connect))/*$" {
        auth_request off;
        proxy_set_header X-Real-IP $remote_addr;
        proxy_pass http://gate:8092;

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use ::inside::{AskPassword, KEY, NewDevice, Person};
+use ::inside::{Accounts, AskPassword, KEY, NewDevice, Person};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -62,8 +62,11 @@ fn say(v: &impl Serialize) -> Answered {
 }
 
 async fn everybody(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answered {
-    if i.read::<serde_json::Value>(&h, &body).is_none() {
+    let Some(said) = i.read::<Option<Accounts>>(&h, &body) else {
         return Ok(no());
+    };
+    if let (Some(said), Ok(mut last)) = (said, i.app.accounts.lock()) {
+        *last = said;
     }
     let now = now();
     let all = i.app.store.change(people::all).await?;
@@ -73,6 +76,7 @@ async fn everybody(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answer
         name: p.name,
         guest: p.guest,
         out_at: p.out_at,
+        known_as: p.known_as,
         groups: p.groups,
     });
     say(&all.collect::<Vec<_>>())
@@ -155,8 +159,8 @@ async fn new_device(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answe
             now: now(),
             lang,
         };
-        act.note(t, Kind::SignIn, "signed in to Jellyfin on a new device")?;
-        act.warn(t, &act.who, Event::NewJellyfin)
+        act.note(t, Kind::SignIn, &format!("signed in to {} on a new device", q.app))?;
+        act.warn(t, &act.who, Event::InApp(&q.app))
     };
     i.app.store.change(work).await?;
     say(&())

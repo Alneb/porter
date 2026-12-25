@@ -36,6 +36,21 @@ pub struct Person {
     /// When they were last signed out everywhere: what is older must end.
     #[serde(default)]
     pub out_at: i64,
+    /// Theirs already in the helper's app, by its name there: the owner says so.
+    #[serde(default)]
+    pub known_as: Option<String>,
+}
+
+/// What the helper says when it asks for them, so that the owner can choose from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Accounts {
+    /// What the app is called.
+    pub app: String,
+    /// Accounts in its app that may be given to somebody: nobody's yet, and no administrator's.
+    pub free: Vec<String>,
+    /// People who have one, by their name here.
+    pub taken: Vec<String>,
 }
 
 impl Person {
@@ -55,6 +70,7 @@ pub struct AskPassword {
 /// `/inside/new-device`: they signed in on one not seen before, and get a mail about it.
 #[derive(Serialize, Deserialize)]
 pub struct NewDevice {
+    pub app: String,
     pub name: String,
     pub ip: IpAddr,
 }

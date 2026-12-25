@@ -348,7 +348,7 @@ async fn what_a_helper_may_ask() {
     );
 
     let before = p.letters().await.len();
-    ask(KEY, "new-device", json!({"name": "ana", "ip": AWAY})).await;
+    ask(KEY, "new-device", json!({"app": "Films", "name": "ana", "ip": AWAY})).await;
     assert_eq!(p.letters().await.len(), before + 1);
     // Guessing through a helper stops where it stops on the page.
     for _ in 0..25 {

@@ -9,6 +9,7 @@ use store::{OptionalExtension, Secret, Transaction, params};
 pub enum Purpose {
     Invite,
     ConfirmEmail,
+    ConfirmBackup,
     NewPassword,
     /// Takes away second factors that were lost.
     Recover,
@@ -19,6 +20,7 @@ impl Purpose {
         match self {
             Purpose::Invite => "invite",
             Purpose::ConfirmEmail => "email",
+            Purpose::ConfirmBackup => "backup",
             Purpose::NewPassword => "password",
             Purpose::Recover => "recover",
         }

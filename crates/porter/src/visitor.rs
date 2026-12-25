@@ -216,6 +216,8 @@ pub struct Sent {
     pub days: String,
     pub until: String,
     pub wait: String,
+    pub one_ok: String,
+    pub known_as: String,
     /// Boxes called `gives:GROUP`.
     #[serde(flatten)]
     pub rest: std::collections::HashMap<String, String>,

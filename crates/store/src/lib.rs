@@ -19,7 +19,8 @@ pub use secret::{Seal, Secret, hash, hash_bytes, new_id, random};
 /// In seconds.
 pub const DAY: i64 = 86400;
 
-const VERSION: i64 = 1;
+/// One per version. A file that has gone out never changes: the next one is added.
+const SCHEMA: [&str; 2] = [include_str!("schema.sql"), include_str!("version_2.sql")];
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
@@ -48,17 +49,17 @@ impl Store {
              PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;",
         )?;
         let t = c.transaction_with_behavior(TransactionBehavior::Exclusive)?;
-        let have: i64 = t.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        match have {
-            0 => {
-                t.execute_batch(include_str!("schema.sql"))?;
-                t.pragma_update(None, "user_version", VERSION)?;
-            }
-            VERSION => {}
-            v => {
-                bail!("the database is version {v}, this program knows {VERSION}: not touching it")
-            }
+        let have: u32 = t.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        let Some(missing) = SCHEMA.get(have as usize..) else {
+            bail!(
+                "the database is version {have}, this program knows {}: not touching it",
+                SCHEMA.len()
+            )
+        };
+        for step in missing {
+            t.execute_batch(step)?;
         }
+        t.pragma_update(None, "user_version", SCHEMA.len() as u32)?;
         t.commit()?;
         Ok(Store(Arc::new(Mutex::new(c))))
     }
@@ -170,6 +171,27 @@ mod tests {
         let gone = tokio::time::timeout(Duration::from_millis(20), slow).await;
         assert!(gone.is_err());
         assert_eq!(lines(&s).await, 1);
+    }
+
+    #[tokio::test]
+    async fn an_older_database_is_brought_along() {
+        let f = std::env::temp_dir().join(format!("porter-{}.db", new_id().unwrap()));
+        let c = Connection::open(&f).unwrap();
+        c.execute_batch(SCHEMA[0]).unwrap();
+        c.pragma_update(None, "user_version", 1).unwrap();
+        c.execute_batch("INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0)")
+            .unwrap();
+        drop(c);
+        for _ in 0..2 {
+            let s = Store::open(&f).unwrap();
+            let q = "INSERT OR IGNORE INTO backup_emails (person, email) SELECT id, 'a@example.net' FROM people";
+            s.change(|t| Ok(t.execute(q, [])?)).await.unwrap();
+            let n = s.change(|t| Ok(t.query_row("SELECT count(*) FROM backup_emails", [], |r| r.get::<_, i64>(0))?));
+            assert_eq!(n.await.unwrap(), 1);
+        }
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", f.display()));
+        }
     }
 
     #[tokio::test]

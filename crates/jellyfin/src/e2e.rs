@@ -46,6 +46,8 @@ struct Fake {
     /// Quick Connect: secret → approved user name.
     approved: HashMap<String, String>,
     next: u32,
+    /// What came with the questions anybody may ask.
+    seen: Vec<String>,
     /// How often `/Users/Me` was asked.
     lookups: u32,
     /// Accounts made by the gate: id → name and policy.
@@ -122,6 +124,7 @@ async fn fake_jellyfin(f: Shared) -> SocketAddr {
     let state = |f: &Shared| f.clone();
     let accounts = fake_accounts(f.clone());
     let (a, b, c, d, e, g) = (state(&f), state(&f), state(&f), state(&f), state(&f), state(&f));
+    let (i, k) = (state(&f), state(&f));
     serve(
         axum::Router::new()
             .route(
@@ -130,7 +133,7 @@ async fn fake_jellyfin(f: Shared) -> SocketAddr {
                     if a.lock().unwrap().trouble == Trouble::Slow {
                         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                     }
-                    let name = v["Username"].as_str().unwrap().to_string();
+                    let name = v["Username"].as_str().unwrap().replace('ſ', "");
                     if v["Pw"] != format!("pw-{}", name.to_lowercase()) {
                         return Err(StatusCode::UNAUTHORIZED);
                     }
@@ -143,6 +146,28 @@ async fn fake_jellyfin(f: Shared) -> SocketAddr {
                     let mut f = b.lock().unwrap();
                     f.next += 1;
                     Json(json!({ "Code": format!("{:06}", f.next), "Secret": format!("s{:06}", f.next) }))
+                }),
+            )
+            .route(
+                "/QuickConnect/Connect",
+                get(
+                    move |h: HeaderMap, Query(q): Query<HashMap<String, String>>| async move {
+                        k.lock().unwrap().seen.push(format!("{h:?} {q:?}"));
+                        Json(json!({ "Authenticated": false }))
+                    },
+                ),
+            )
+            .route(
+                "/System/Info/Public",
+                get(move |h: HeaderMap| async move {
+                    let mut f = i.lock().unwrap();
+                    f.seen.push(format!("{h:?}"));
+                    if f.trouble == Trouble::Starting {
+                        return Err(StatusCode::SERVICE_UNAVAILABLE);
+                    }
+                    Ok(Json(
+                        json!({ "LocalAddress": "http://jellyfin:8096", "Version": "12.4.0" }),
+                    ))
                 }),
             )
             .route(
@@ -314,6 +339,7 @@ impl FakePorter {
             groups: theirs.map(|g| g.to_string()).collect(),
             guest: groups.contains(&"guest"),
             out_at: 0,
+            known_as: None,
         };
         self.inner().people.insert(name.into(), (p, password.into()));
     }
@@ -465,11 +491,8 @@ async fn only_tokens_issued_here_pass() {
     assert_eq!(t.code("GET", "/Auth/Keys", OUTSIDE, Some(&tok)).await, 403);
     assert_eq!(t.code("GET", "/Auth/Keys", HOME, Some(&tok)).await, 204);
     assert_eq!(t.code("GET", "/web/../Users", HOME, Some(&tok)).await, 403);
-    // Public routes work with an expired token too.
-    assert_eq!(
-        t.code("GET", "/Branding/Configuration", OUTSIDE, Some("dead")).await,
-        204
-    );
+    // What the gate answers itself does not get past it, even when nginx reads the path in another way.
+    assert_eq!(t.code("GET", "/Branding/Configuration", OUTSIDE, None).await, 403);
 
     assert_eq!(t.code("POST", "/Sessions/Logout", OUTSIDE, Some(&tok)).await, 204);
     assert_eq!(t.code("GET", "/Users/Me", OUTSIDE, Some(&tok)).await, 401);
@@ -498,6 +521,8 @@ async fn the_owner_hears_of_somebody_known_and_of_nobody_else() {
     assert_eq!(t.code("GET", "/Users/Me", OUTSIDE, Some(&tok)).await, 204);
     assert_eq!(t.code("GET", "/Users/Me", OUTSIDE, None).await, 401);
     assert_eq!(t.login("bob", "wrong", OUTSIDE).await.status, 401);
+    // Nor somebody at bob's trying the locked doors.
+    assert_eq!(t.code("POST", "/Users/ForgotPassword", OUTSIDE, None).await, 403);
     // Now a real one, twice: it rings once.
     for _ in 0..2 {
         assert_eq!(t.code("GET", "/Users/Me", OUTSIDE, Some("dead")).await, 401);
@@ -921,7 +946,13 @@ async fn with_people() -> (T, FakePorter) {
     std::fs::write(dir.join("porter"), PORTER_KEY).unwrap();
     let url = format!("http://{}", fake.serve().await);
     let porter = Arc::new(crate::porter::Porter::new(&url, &dir.join("porter")).unwrap());
-    let people = crate::people::People::open(part.people, &dir.join("state.json"), porter).unwrap();
+    let people = crate::people::People::open(
+        part.people,
+        &dir.join("state.json"),
+        porter,
+        vec!["bob".into(), "alice".into()],
+    )
+    .unwrap();
     t.app = axum::Router::new();
     let app = Arc::get_mut(&mut t.state).expect("the router is gone");
     app.people = Some(people);
@@ -1106,7 +1137,7 @@ async fn one_request_cannot_make_the_gate_ask_hundreds_of_times() {
     ])
     .await;
     let many = (0..300).map(|n| format!("apikey={n}&")).collect::<String>();
-    let uri = format!("/System/Ping?{many}");
+    let uri = format!("/web/main.js?{many}");
     assert_eq!(t.code("GET", &uri, OUTSIDE, None).await, 204);
     assert_eq!(t.jf.lock().unwrap().lookups, 0);
 }
@@ -1239,4 +1270,101 @@ async fn a_code_from_before_a_sign_out_everywhere_is_dead() {
     let kept = t.state.codes.new_for("ana", now + 1);
     dir.inner().people.get_mut("ana").unwrap().0.active = false;
     assert_eq!(t.login("ana", &kept, OUTSIDE).await.status, 401, "paused");
+}
+
+/// The owner gives somebody the Jellyfin account they had: linked when they exist at porter, limited, and
+/// closed to its old password.
+#[tokio::test]
+async fn an_account_from_before_is_linked() {
+    let (t, dir) = with_people().await;
+    let policy = json!({ "IsAdministrator": false, "IsDisabled": false, "EnableAllFolders": true });
+    t.jf.lock().unwrap().made.insert("0d".into(), ("dora".into(), policy));
+    t.login("dora", "pw-dora", OUTSIDE).await.token();
+    let known = |name: &str, account: &str| {
+        dir.with(name, "dir", &["active", "jellyfin-1"]);
+        dir.inner().people.get_mut(name).unwrap().0.known_as = Some(account.into());
+    };
+    known("cleo", "Dora");
+    t.follow().await;
+    assert_eq!(t.policy("dora")["EnabledFolders"], json!(["f1"]));
+    assert_eq!(t.login("dora", "pw-dora", OUTSIDE).await.status, 401, "past porter");
+    // However it is spelled: the fake reads a long s as an s, as some comparisons do.
+    assert_eq!(
+        t.login("ſdora", "pw-dora", OUTSIDE).await.status,
+        401,
+        "in another spelling"
+    );
+    let tok = t.login("cleo", "dir", OUTSIDE).await.token();
+    assert_eq!(t.code("GET", "/Items", OUTSIDE, Some(&tok)).await, 204);
+    assert_eq!(t.jf.lock().unwrap().made.len(), 1, "no second account");
+    // Not an administrator's, one of the configuration, one somebody has already, or none.
+    for (i, account) in ["root", "bob", "dora", "nobody"].iter().enumerate() {
+        let name = format!("eve{i}");
+        known(&name, account);
+        t.follow().await;
+        assert_eq!(t.login(&name, "dir", OUTSIDE).await.status, 401, "{account}");
+    }
+    assert_eq!(t.jf.lock().unwrap().made.len(), 1);
+}
+
+/// Before signing in, everything is answered here: Jellyfin sees nothing of what a stranger sends.
+#[tokio::test]
+async fn a_stranger_never_reaches_jellyfin() {
+    let t = setup(&[]).await;
+    let evil = [
+        (
+            "authorization",
+            "MediaBrowser Client=\"<x>\", DeviceId=\"1\", Token=\"evil\"",
+        ),
+        ("x-evil", "evil"),
+        ("cookie", "evil=1"),
+    ];
+    let ask = |method: &'static str, path: &'static str| t.send(method, path, OUTSIDE, &evil, "evil".into());
+    for path in [
+        "/System/Info/Public?evil=1",
+        "/emby/system/info/public",
+        "//System//Info/Publi%63",
+    ] {
+        let r = ask("GET", path).await;
+        assert_eq!(
+            (r.status.as_u16(), &r.json()["Version"]),
+            (200, &json!("12.4.0")),
+            "{path}"
+        );
+        assert!(!r.json().to_string().contains("8096"), "its inner address");
+    }
+    assert_eq!(t.jf.lock().unwrap().seen.len(), 1, "one copy for all");
+    let r = ask("GET", "/QuickConnect/Connect?evil=1&Secret=abc123").await;
+    assert_eq!((r.status.as_u16(), &r.json()["Authenticated"]), (200, &json!(false)));
+    for path in [
+        "/QuickConnect/Connect",
+        "/QuickConnect/Connect?secret=a%26b",
+        "/QuickConnect/Connect?secret=../x",
+    ] {
+        assert_eq!(ask("GET", path).await.status, 404, "{path}");
+    }
+    let seen = t.jf.lock().unwrap().seen.join(" ");
+    assert!(
+        !seen.contains("evil") && !seen.contains("<x>") && seen.contains("%3Cx%3E"),
+        "{seen}"
+    );
+    assert!(ask("GET", "/GetUtcTime").await.json()["RequestReceptionTime"].is_string());
+    // A code can be had, but not without end.
+    let mut codes = 0;
+    while ask("POST", "/QuickConnect/Initiate").await.status == 200 {
+        codes += 1;
+        assert!(codes < 100);
+    }
+    assert_eq!(codes, 30);
+}
+
+#[tokio::test]
+async fn jellyfin_away_is_said_at_once() {
+    let t = setup(&[]).await;
+    t.jf.lock().unwrap().trouble = Trouble::Starting;
+    for _ in 0..5 {
+        let r = t.send("GET", "/System/Info/Public", OUTSIDE, &[], String::new()).await;
+        assert_eq!(r.status, 502);
+    }
+    assert_eq!(t.jf.lock().unwrap().seen.len(), 1, "not asked again and again");
 }

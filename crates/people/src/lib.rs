@@ -3,6 +3,7 @@
 //! transaction together with its line in the log (docs/SECURITY.md, 10 and 13).
 
 pub mod about;
+pub mod backup;
 pub mod invite;
 pub mod listed;
 
@@ -94,6 +95,12 @@ pub struct Person {
     /// Came with an invite.
     pub guest: bool,
     pub groups: Vec<String>,
+    /// Those for which one factor is enough, though the configuration says two.
+    pub eased: Vec<String>,
+    /// Those the configuration gives.
+    pub listed: Vec<String>,
+    /// Their account in a helper's app from before, by its name there.
+    pub known_as: Option<String>,
     pub about: about::About,
 }
 
@@ -117,7 +124,7 @@ impl Person {
 pub fn get(t: &Transaction, id: &str) -> Result<Option<Person>> {
     let p = t
         .prepare_cached(
-            "SELECT name, email, email_ok, state, until, out_at, invite IS NOT NULL FROM people WHERE id = ?1",
+            "SELECT name, email, email_ok, state, until, out_at, invite IS NOT NULL, known_as FROM people WHERE id = ?1",
         )?
         .query_row([id], |r| {
             Ok(Person {
@@ -130,13 +137,25 @@ pub fn get(t: &Transaction, id: &str) -> Result<Option<Person>> {
                 out_at: r.get(5)?,
                 guest: r.get(6)?,
                 groups: Vec::new(),
+                eased: Vec::new(),
+                listed: Vec::new(),
+                known_as: r.get(7)?,
                 about: about::About::new(),
             })
         })
         .optional()?;
     let Some(mut p) = p else { return Ok(None) };
-    let mut q = t.prepare_cached("SELECT name FROM groups WHERE person = ?1 ORDER BY name")?;
-    p.groups = q.query_map([id], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut q = t.prepare_cached("SELECT name, one_ok, listed FROM groups WHERE person = ?1 ORDER BY name")?;
+    for g in q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
+        let (name, one_ok, listed): (String, bool, bool) = g?;
+        if one_ok {
+            p.eased.push(name.clone());
+        }
+        if listed {
+            p.listed.push(name.clone());
+        }
+        p.groups.push(name);
+    }
     p.about = about::of(t, id)?;
     Ok(Some(p))
 }
@@ -241,6 +260,7 @@ fn gone(t: &Transaction, id: &str, now: i64) -> Result<()> {
         [id],
     )?;
     t.execute("DELETE FROM about WHERE person = ?1", [id])?;
+    t.execute("DELETE FROM backup_emails WHERE person = ?1", [id])?;
     t.execute("DELETE FROM groups WHERE person = ?1", [id])?;
     t.execute("DELETE FROM keys WHERE person = ?1", [id])?;
     t.execute("DELETE FROM codes WHERE person = ?1", [id])?;
@@ -312,16 +332,28 @@ pub fn since_link(t: &Transaction, id: &str, now: i64) -> Result<Option<i64>> {
     Ok(at.map(|at| now - at))
 }
 
-/// Whom to send a link for a new password: only an address that somebody has answered from.
+/// Whom to send a link for a new password, and where: only addresses that somebody has answered from.
 /// The page says the same whether this finds anybody or not.
-pub fn for_reset(t: &Transaction, name_or_email: &str) -> Result<Option<(String, String)>> {
-    let q = "SELECT id, email FROM people
-             WHERE email_ok = 1 AND state = 'active' AND (name = ?1 OR email = ?1)";
-    let mut q = t.prepare_cached(q)?;
-    let found = q
-        .query_map([name_or_email.trim()], |r| Ok((r.get(0)?, r.get(1)?)))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(only(found))
+pub fn for_reset(t: &Transaction, name_or_email: &str) -> Result<Option<(String, Vec<String>)>> {
+    let find = |q: &str| {
+        let mut q = t.prepare_cached(q)?;
+        let found = q.query_map([name_or_email.trim()], |r| r.get(0))?;
+        anyhow::Ok(only(found.collect::<Result<Vec<String>, _>>()?))
+    };
+    let main = "SELECT id FROM people WHERE state = 'active' AND (name = ?1 OR (email = ?1 AND email_ok = 1))";
+    // Somebody's main address may be a backup of others: it stands for its owner.
+    let backup = "SELECT p.id FROM backup_emails b JOIN people p ON p.id = b.person
+                  WHERE b.email = ?1 AND b.ok = 1 AND p.state = 'active'
+                    AND NOT EXISTS (SELECT 1 FROM people WHERE name = ?1 OR (email = ?1 AND email_ok = 1))";
+    let id = match find(main)? {
+        Some(id) => id,
+        None => match find(backup)? {
+            Some(id) => id,
+            None => return Ok(None),
+        },
+    };
+    let to = backup::mailboxes(t, &id)?;
+    Ok(Some((id, to)).filter(|(_, to)| !to.is_empty()))
 }
 
 /// A name can be somebody else's address: then it is nobody's.
@@ -388,6 +420,10 @@ pub fn confirm_email(t: &Transaction, code: &str, place: &str, now: i64) -> Resu
     if n != 1 {
         return Err(No::Link.into());
     }
+    t.execute(
+        "DELETE FROM backup_emails WHERE person = ?1 AND email = ?2",
+        [&l.about, &l.data],
+    )?;
     // Sent to the address before.
     let old = "DELETE FROM links WHERE about = ?1 AND purpose IN ('password', 'recover')";
     t.execute(old, [&l.about])?;

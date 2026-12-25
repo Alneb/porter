@@ -123,9 +123,7 @@ impl Jellyfin {
             code: String,
             secret: String,
         }
-        let (s, b) = self
-            .call(Method::POST, "/QuickConnect/Initiate", &d.header(), Some(ip), None)
-            .await?;
+        let (s, b) = self.quick_start(d, ip).await?;
         if s != StatusCode::OK {
             bail!("Quick Connect answered {s}: is it enabled in Jellyfin?");
         }
@@ -141,6 +139,22 @@ impl Jellyfin {
         self.by_quick_connect(&p.secret, d, ip)
             .await?
             .context("Jellyfin refused the approved sign-in")
+    }
+
+    /// What anybody may ask, without the key.
+    pub async fn public(&self, path: &str) -> Result<(StatusCode, Bytes)> {
+        self.at.send(Method::GET, path, &[], None).await
+    }
+
+    pub async fn quick_start(&self, d: &Device, ip: IpAddr) -> Result<(StatusCode, Bytes)> {
+        self.call(Method::POST, "/QuickConnect/Initiate", &d.header(), Some(ip), None)
+            .await
+    }
+
+    /// `secret`: letters and digits only, the caller has checked.
+    pub async fn quick_state(&self, secret: &str, d: &Device, ip: IpAddr) -> Result<(StatusCode, Bytes)> {
+        let path = format!("/QuickConnect/Connect?secret={secret}");
+        self.call(Method::GET, &path, &d.header(), Some(ip), None).await
     }
 
     pub async fn users(&self) -> Result<Vec<User>> {

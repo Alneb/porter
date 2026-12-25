@@ -39,6 +39,8 @@ pub struct App {
     pub tokens: Tokens,
     pub openid: Option<openid::Apps>,
     pub notify: Option<Notifier>,
+    /// What the helper said last.
+    pub accounts: std::sync::Mutex<inside::Accounts>,
 }
 
 pub type Shared = Arc<App>;
@@ -74,6 +76,7 @@ impl App {
             tokens: Tokens::new()?,
             openid: cfg.openid.as_ref().map(openid::Apps::new).transpose()?,
             notify: cfg.notify_url.as_deref().map(Notifier::new).transpose()?,
+            accounts: std::sync::Mutex::default(),
             cfg,
             store,
             seal,
@@ -84,7 +87,10 @@ impl App {
     /// The people in the configuration, before anybody is let in.
     pub async fn follow(&self) -> Result<()> {
         let all = self.cfg.listed()?;
-        self.store.change(move |t| people::listed::follow(t, &all, now())).await
+        let gives: Vec<String> = self.cfg.gives.iter().map(|g| g.group.clone()).collect();
+        self.store
+            .change(move |t| people::listed::follow(t, &all, &gives, now()))
+            .await
     }
 
     /// `path`: with its query, as the visitor sent it.
@@ -98,15 +104,30 @@ impl App {
             Some(s) if s.second_at.is_some() => Proof::Two,
             Some(_) => Proof::One,
         };
-        let ask = Ask {
-            user: s.map(|s| &s.name[..]),
-            groups: s.map_or(&[], |s| &s.groups[..]),
-            host,
-            path_query: &path,
-            method,
-            ip,
+        let answer = |groups: &[String], proof| {
+            let ask = Ask {
+                user: s.map(|s| &s.name[..]),
+                groups,
+                host,
+                path_query: &path,
+                method,
+                ip,
+            };
+            self.rules.answer(&ask, proof)
         };
-        self.rules.answer(&ask, proof)
+        let said = answer(s.map_or(&[], |s| &s.groups[..]), proof);
+        let Some(s) = s.filter(|s| said == Answer::SecondFactor && !s.eased.is_empty()) else {
+            return said;
+        };
+        // Only what these groups alone open: a rule for everybody, or for a group they have from the
+        // configuration, asks for both as before.
+        let others: Vec<String> = s.groups.iter().filter(|g| !s.eased.contains(g)).cloned().collect();
+        let opens = |groups: &[String]| answer(groups, Proof::Two) == Answer::Open;
+        if opens(&s.eased) && !opens(&others) {
+            Answer::Open
+        } else {
+            said
+        }
     }
 
     /// To the second factor, and back to this page of ours.
@@ -137,8 +158,17 @@ impl App {
 pub fn router(app: Shared) -> Router {
     Router::new()
         .route("/", get(enter::home))
-        .route("/style.css", get(|| async { asset("text/css", web::STYLE) }))
-        .route("/keys.js", get(|| async { asset("text/javascript", web::KEYS_JS) }))
+        .route("/style.css", get(|| async { asset("text/css", web::STYLE.as_bytes()) }))
+        .route(
+            "/keys.js",
+            get(|| async { asset("text/javascript", web::KEYS_JS.as_bytes()) }),
+        )
+        .route(
+            "/icon.svg",
+            get(|| async { asset("image/svg+xml", web::ICON.as_bytes()) }),
+        )
+        .route("/icon.png", get(|| async { asset("image/png", web::ICON_PNG) }))
+        .route("/favicon.ico", get(|| async { asset("image/png", web::ICON_PNG) }))
         .route("/look", get(enter::look))
         .route("/signin", get(enter::signin_page).post(enter::signin_password))
         .route("/signin/key/ask", post(enter::signin_key_ask))
@@ -167,6 +197,7 @@ pub fn router(app: Shared) -> Router {
         .route("/accounts/switch/key", post(accounts::switch_key))
         .route("/accounts/forget", post(accounts::forget))
         .route("/signout", post(accounts::signout))
+        .route("/logout", get(accounts::logout))
         .route("/people", get(owner::list))
         .route("/people/one", get(owner::one))
         .route("/people/opens", post(owner::set_opens))
@@ -179,6 +210,8 @@ pub fn router(app: Shared) -> Router {
         .route("/people/lost-key", post(owner::lost_key))
         .route("/about", get(about::mine).post(about::mine_save))
         .route("/email", get(about::email).post(about::email_save))
+        .route("/email/backup", get(about::backup).post(about::backup_add))
+        .route("/email/backup/remove", post(about::backup_remove))
         .route("/codes", get(about::codes).post(about::codes_on))
         .route("/codes/remove", post(about::codes_off))
         .route("/people/about", get(about::theirs).post(about::theirs_save))
@@ -193,6 +226,10 @@ pub fn router(app: Shared) -> Router {
         .route("/forgot", get(links::forgot_page).post(links::forgot))
         .route("/reset", get(links::reset_page).post(links::reset))
         .route("/confirm", get(links::confirm_page).post(links::confirm))
+        .route(
+            "/confirm-backup",
+            get(links::confirm_backup_page).post(links::confirm_backup),
+        )
         .route("/tokens", get(app_tokens::list))
         .route("/tokens/new", get(app_tokens::new_page).post(app_tokens::new))
         .route("/tokens/revoke", post(app_tokens::revoke))

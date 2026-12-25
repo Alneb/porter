@@ -14,7 +14,7 @@ hex.workspace = true
 hmac.workspace = true
 serde.workspace = true
 sha2.workspace = true
-zeroize.workspace = true
+zeroize = { workspace = true, features = ["serde"] }
 
 [lints]
 workspace = true

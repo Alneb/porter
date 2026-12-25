@@ -175,6 +175,8 @@ pub struct Ways {
     pub may_add: bool,
     /// Set in the server's configuration, so not a choice here.
     pub always_key: bool,
+    /// Seconds a key counts for when switching here.
+    pub remember: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +251,13 @@ pub fn ways(l: &Look, w: &Ways, s: Option<Say>) -> Markup {
             } } }
             section { h2 { (t("Switching to this account", "Cambiar a esta cuenta")) }
                 @if w.always_key {
-                    p.about { (t("Always asks for your key, at home too. The server's configuration says so.",
-                        "Pide siempre tu llave, también en casa. Lo dice la configuración del servidor.")) }
+                    p.about { @if w.remember > 0 {
+                        (t("Asks for your key, at home too, unless you used it in this browser a short while ago:",
+                            "Pide tu llave, también en casa, salvo si la usaste hace poco en este navegador:"))
+                        " " ((w.remember + 3599) / 3600) " " (t("hours at most.", "horas como mucho."))
+                    } @else {
+                        (t("Always asks for your key, at home too.", "Pide siempre tu llave, también en casa."))
+                    } " " (t("The server's configuration says so.", "Lo dice la configuración del servidor.")) }
                 } @else {
                     p.about { (t("What another account in this browser needs to switch to this one.", "Lo que otra cuenta de este navegador necesita para cambiar a esta.")) }
                     form.form method="post" action="/switching" { (hidden(l, ""))

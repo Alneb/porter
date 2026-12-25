@@ -14,6 +14,7 @@ mod csrf;
 #[cfg(test)]
 mod e2e;
 mod file;
+mod front;
 mod http;
 mod jellyfin;
 mod net;
@@ -74,7 +75,15 @@ fn build(cfg: config::Config) -> Result<http::App> {
     };
     let porter = Arc::new(porter::Porter::new(&cfg.porter_url, &cfg.porter_key_file)?);
     let people = match &cfg.people {
-        Some(p) => Some(people::People::open(p.clone(), &cfg.state_file, porter.clone())?),
+        Some(p) => {
+            let listed = cfg.accounts.iter().map(|a| a.jellyfin.clone()).collect();
+            Some(people::People::open(
+                p.clone(),
+                &cfg.state_file,
+                porter.clone(),
+                listed,
+            )?)
+        }
         None => None,
     };
     let notify = cfg.notify_url.as_deref().map(notify::Notifier::new);
@@ -86,6 +95,7 @@ fn build(cfg: config::Config) -> Result<http::App> {
         state: state::State::open(cfg.state_file.clone(), rules)?,
         codes: codes::Codes::default(),
         brake: brake::Brake::new(20, 15 * 60),
+        front: front::Front::default(),
         alerts: alerts::Alerts::new(notify.transpose()?),
         strangers: strangers::Strangers::default(),
         cfg,

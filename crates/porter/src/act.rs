@@ -69,17 +69,16 @@ impl Act {
         note(t, self.now, &self.who, kind, what, &self.place)
     }
 
-    /// Tells `person`, at a confirmed address if there is one, in the language of whoever did it.
-    pub fn warn(&self, t: &Transaction, person: &str, e: Event) -> Result<()> {
+    /// Tells `person`, at every confirmed address, in the language of whoever did it.
+    pub fn warn(&self, t: &Transaction, person: &str, e: Event<'_>) -> Result<()> {
         let Some(p) = people::get(t, person)? else {
             return Ok(());
         };
-        let Some(to) = p.sure_email() else { return Ok(()) };
-        self.mail(
-            t,
-            to,
-            letters::warning(e, self.lang, &p.name, &self.place, &self.app.cfg.origin),
-        )
+        for to in people::backup::mailboxes(t, person)? {
+            let l = letters::warning(e, self.lang, &p.name, &self.place, &self.app.cfg.origin);
+            self.mail(t, &to, l)?;
+        }
+        Ok(())
     }
 
     /// Nothing happens where porter sends no mail.
@@ -90,10 +89,13 @@ impl Act {
         mail::queue(t, &self.app.seal, to, l, self.now)
     }
 
-    /// A new link for `person`, sent to `to`. `data`: what it is to confirm.
-    pub fn mail_link(&self, t: &Transaction, p: Purpose, person: &str, data: &str, to: &str) -> Result<()> {
+    /// A new link for `person`, the same to every address in `to`. `data`: what it is to confirm.
+    pub fn mail_link(&self, t: &Transaction, p: Purpose, person: &str, data: &str, to: &[String]) -> Result<()> {
         let link = new_link(t, &self.app, p, person, data, self.now)?;
-        self.mail(t, to, letters::with_link(p, self.lang, &link))
+        for to in to {
+            self.mail(t, to, letters::with_link(p, self.lang, &link))?;
+        }
+        Ok(())
     }
 }
 
@@ -102,6 +104,7 @@ pub fn address(a: &App, p: Purpose, code: &str) -> String {
     let page = match p {
         Purpose::Invite => "join",
         Purpose::ConfirmEmail => "confirm",
+        Purpose::ConfirmBackup => "confirm-backup",
         Purpose::NewPassword => "reset",
         Purpose::Recover => "recover",
     };
@@ -110,7 +113,10 @@ pub fn address(a: &App, p: Purpose, code: &str) -> String {
 
 /// For a person. The owner may pass one on by hand, so an hour would often be too short.
 pub fn new_link(t: &Transaction, a: &App, p: Purpose, person: &str, data: &str, now: i64) -> Result<String> {
-    let days = if p == Purpose::ConfirmEmail { 7 } else { 1 };
+    let days = match p {
+        Purpose::ConfirmEmail | Purpose::ConfirmBackup => 7,
+        _ => 1,
+    };
     let code = link::make(t, p, person, data, now + days * DAY)?;
     Ok(address(a, p, code.expose()))
 }

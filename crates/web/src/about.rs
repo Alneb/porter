@@ -14,6 +14,10 @@ fn back(l: &Look) -> Markup {
 pub struct Email<'a> {
     pub now: Option<&'a str>,
     pub ok: bool,
+    /// Each with whether it was confirmed.
+    pub backups: &'a [(&'a str, bool)],
+    /// Porter can send any.
+    pub mail: bool,
 }
 
 /// `whose`: a person's id and name, when the owner changes it for them.
@@ -48,7 +52,20 @@ pub fn about(
                     span { @if e.now.is_some() { @if e.ok { (t("Confirmed. Used if you forget your password.", "Confirmado. Se usa si olvidas la contraseña.")) }
                         @else { (t("Not confirmed yet.", "Sin confirmar todavía.")) } } } }
                 div.do { a.btn href=(match whose { None => "/email".to_string(), Some((id, _)) => format!("/people/email?id={id}") }) { (t("Change", "Cambiar")) } }
-            } } }
+            }
+                @for (email, ok) in e.backups { li {
+                    div.what { strong { (email) } span.state { (t("backup", "de respaldo")) }
+                        span { @if *ok { (t("Confirmed. Links and warnings go there too.", "Confirmado. Los enlaces y avisos van también ahí.")) }
+                            @else { (t("Not confirmed yet. No mail? Add it again.", "Sin confirmar todavía. ¿No llega el correo? Añádelo otra vez.")) } } }
+                    @if whose.is_none() { div.do { form method="post" action="/email/backup/remove" { (hidden(l, "")) input type="hidden" name="email" value=(email);
+                        button.link.bad { (t("Remove", "Quitar")) } } } }
+                } }
+                @if whose.is_none() && e.mail && e.backups.len() < 3 { li {
+                    div.what { strong { (t("Backup email", "Correo de respaldo")) }
+                        span { (t("Gets you back in if you lose your main mailbox too.", "Te deja volver a entrar si pierdes también tu correo principal.")) } }
+                    div.do { a.btn href="/email/backup" { (t("Add", "Añadir")) } }
+                } }
+            } }
             form.form method="post" action=(if whose.is_some() { "/people/about" } else { "/about" }) { (hidden(l, ""))
                 @if let Some((id, _)) = whose { input type="hidden" name="id" value=(id); }
                 (field("name", t("Full name", "Nombre completo"), "text", t("What apps show to others. Empty: the sign-in name.", "Lo que las apps muestran a los demás. Vacío: el nombre de acceso.")))
@@ -93,6 +110,32 @@ pub fn email(l: &Look, whose: Option<(&str, &str)>, now: &str, mail: bool, say: 
                 }
             }
             div.end-links { a href=(back) { (t("Back", "Volver")) } }
+        },
+    )
+}
+
+pub fn backup(l: &Look, typed: &str, say: Option<&str>, sent: bool) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let title = t("Backup email", "Correo de respaldo");
+    page(
+        l,
+        Width::One,
+        title,
+        html! {
+            h1 { (title) }
+            (bad(say))
+            @if sent {
+                p.lead { (t("A link is on its way there. The address counts once the link is pressed.", "Un enlace va de camino. La dirección contará cuando se pulse.")) }
+            } @else {
+                p.lead { (t("A mailbox somewhere else is best: whoever reads it can set a new password for you.",
+                    "Mejor un buzón en otro sitio: quien lo lea puede ponerte una contraseña nueva.")) }
+                form method="post" action="/email/backup" { (hidden(l, ""))
+                    label.field { (t("Email", "Correo")) input name="email" type="email" autocomplete="off" maxlength="254" value=(typed) required;
+                        small { (t("Your other addresses are told.", "Se avisa a tus otras direcciones.")) } }
+                    button.btn.main.full { (t("Continue", "Continuar")) }
+                }
+            }
+            div.end-links { a href="/about" { (t("Back", "Volver")) } }
         },
     )
 }

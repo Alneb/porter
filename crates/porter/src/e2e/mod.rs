@@ -67,7 +67,7 @@ async fn porter_with(cfg: crate::config::Config) -> Porter {
                     "INSERT INTO people (id, name, email, password, state, created) VALUES (?1, ?2, ?2 || '@example.net', ?3, 'active', 0)",
                     params![id, name, hash],
                 )?;
-                t.execute("INSERT INTO groups VALUES (?1, ?2)", params![id, group])?;
+                t.execute("INSERT INTO groups (person, name) VALUES (?1, ?2)", params![id, group])?;
             }
             Ok(())
         })
@@ -115,7 +115,7 @@ impl Porter {
             status,
             to,
             who,
-            body: String::from_utf8(body.to_vec()).unwrap(),
+            body: String::from_utf8_lossy(&body).into_owned(),
             set,
         }
     }
