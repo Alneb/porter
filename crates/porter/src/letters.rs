@@ -135,11 +135,23 @@ pub fn with_link(p: Purpose, l: Lang, link: &str) -> Letter {
     }
 }
 
-pub fn invite(l: Lang, by: &str, opens: &[String], link: &str) -> Letter {
-    let what = opens.join(", ");
+/// `who`: the account that asks for this address.
+pub fn confirm(p: Purpose, l: Lang, who: &str, origin: &str, link: &str) -> Letter {
+    let rest = with_link(p, l, link);
     let first = match l {
-        Lang::En => format!("{by} invites you to {what}."),
-        Lang::Es => format!("{by} te invita a {what}."),
+        Lang::En => format!("The account \"{who}\" at {origin} gave this address."),
+        Lang::Es => format!("La cuenta «{who}» de {origin} ha dado esta dirección."),
+    };
+    Letter {
+        text: format!("{first}\n\n{}", rest.text),
+        ..rest
+    }
+}
+
+pub fn invite(l: Lang, by: &str, link: &str) -> Letter {
+    let first = match l {
+        Lang::En => format!("{by} invites you."),
+        Lang::Es => format!("{by} te invita."),
     };
     let rest = with_link(Purpose::Invite, l, link);
     Letter {

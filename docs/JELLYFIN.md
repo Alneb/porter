@@ -64,6 +64,15 @@ disabled in Jellyfin within a minute; "Sign out everywhere" ends their devices a
 person's page, an account that Jellyfin had before (never an administrator's or one in `[[accounts]]`): it is linked once the person exists in porter, sees
 only their libraries from then on, keeps what was watched, and its old password no longer works here. A new device is told to its person
 by mail. The gate asks porter on its inner address (`inside.rs`), with a key; it never sees the database.
+Somebody removed in porter is disabled in Jellyfin too, or their account is deleted there, as the owner chose. Only an account
+the gate made or linked, found by its id: never an administrator's, never one in `[[accounts]]`, never one that only has the same name. When it
+cannot be done, porter's People page says why, and the gate tries again every minute.
+
+An account loses what is not theirs alone when it is made or linked: deleting media, live TV, collections, subtitles, lyrics, other people's
+players. Accounts linked before this version are not changed. When a library of the configuration does not exist in Jellyfin, people get the
+others, and the owner is told once. When somebody the gate linked was made an administrator in Jellyfin since, the gate leaves the account
+alone: paused or removed, they are only signed out here, and the owner is told to do the rest there.
+
 A password alone is enough here, also for people with a second factor: list an account with `password = "never"` to stop that.
 
 ### Telling a browser from an app

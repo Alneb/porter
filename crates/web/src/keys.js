@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// The only script: asks the browser for a key, copies what is shown once, and keeps a button from being pressed
-// twice. Everything else on these pages is plain HTML.
+// The only script: asks the browser for a key, copies what is shown once, keeps a button from being pressed
+// twice, and shows what a ticked group brings. Everything else on these pages is plain HTML.
 "use strict";
 (() => {
   const enc = (b) => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -38,6 +38,46 @@
         box.select();
       }
     });
+  }
+  // What comes with something ticked is a fact and not a choice; porter says the same once the form is sent.
+  for (const apps of document.querySelectorAll(".apps")) {
+    const all = [...apps.querySelectorAll(".pick[data-group]")];
+    const say = (el, name, from) => { el.textContent = `${name ? name + ", " : ""}${apps.dataset.with} ${from}`; };
+    const title = (p) => {
+      const app = p.closest(".app").querySelector(".name").textContent;
+      return p.dataset.name && p.dataset.name !== app ? `${app}: ${p.dataset.name}` : app;
+    };
+    for (const p of all) {
+      p.fact = document.createElement("p");
+      p.fact.className = "fact";
+      p.before(p.fact);
+    }
+    const none = [...apps.querySelectorAll(".pick.none span")].map((el) => [el, el.textContent]);
+    const level = (p) => p.querySelector("input[type=radio]");
+    const first = (p) => p.closest(".app").querySelector(".none input");
+    const comes = (p) => all.filter((o) => o.querySelector("input").checked && o.dataset.has.split("\n").includes(p.dataset.group)
+      && !(level(p) && o.closest(".app") === p.closest(".app"))).map(title).join(", ");
+    const show = (ev) => {
+      for (const [el, text] of none) el.textContent = text;
+      // A chosen level that comes with something else now is the first line, and chosen again when that goes.
+      for (const p of all.filter(level)) {
+        if (ev && ev.target.name === level(p).name) p.held = false;
+        if (comes(p)) {
+          if (level(p).checked) { p.held = true; first(p).checked = true; }
+        } else if (p.held) { p.held = false; level(p).checked = true; }
+      }
+      for (const p of all) {
+        const row = p.closest(".app");
+        const from = comes(p);
+        p.hidden = Boolean(from);
+        p.fact.hidden = !from || Boolean(level(p));
+        if (!from) continue;
+        const own = p.dataset.name === row.querySelector(".name").textContent ? "" : p.dataset.name;
+        say(level(p) ? row.querySelector(".none span") : p.fact, own, from);
+      }
+    };
+    apps.addEventListener("change", show);
+    show(null);
   }
   // Coming back to a page with the back button.
   window.addEventListener("pageshow", (ev) => { if (ev.persisted) location.reload(); });

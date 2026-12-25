@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Signing in and out, and what is asked before a way in changes.
 
+use serde_json::json;
+
 use super::*;
 
 #[tokio::test]
@@ -307,6 +309,41 @@ async fn a_forgotten_password_tells_nothing() {
     assert_eq!(p.letters().await.len(), 1, "not again at once");
 }
 
+/// Anybody can ask for a link in somebody else's name: that must not end the one they are about to use.
+#[tokio::test]
+async fn a_stranger_who_asks_ends_no_link() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let printed = crate::links::print(&p.app, "ana", Purpose::NewPassword).await.unwrap();
+    let of = |url: &str| format!("/reset?code={}", url.split('=').nth(1).unwrap().trim());
+    let mut all = vec![of(&printed)];
+    for n in 1..8 {
+        // Six minutes later each time.
+        p.sql("UPDATE links SET until = until - 360 WHERE data = 'asked'").await;
+        p.browser(AWAY).send("/forgot", "/forgot", &[("name", "ana")]).await;
+        let sent = p.letters().await;
+        assert_eq!(sent.len(), n.min(5), "five a day");
+        all.push(of(&link_in(&sent.last().unwrap().text, "reset")));
+    }
+    all.dedup();
+    assert_eq!(all.len(), 6);
+    let mut b = p.browser(AWAY);
+    for l in &all {
+        assert_eq!(b.see(l).await.status, 200, "{l}");
+    }
+    // One is used: the rest are over.
+    let code = all[2].split('=').nth(1).unwrap().to_string();
+    let form = [
+        ("code", &code[..]),
+        ("password", "a new password"),
+        ("again", "a new password"),
+    ];
+    assert_eq!(b.send(&all[2], "/reset", &form).await.to, "/signin");
+    for l in &all {
+        assert_eq!(b.see(l).await.status, 404, "{l}");
+    }
+}
+
 #[tokio::test]
 async fn a_lost_phone() {
     let p = porter().await;
@@ -473,6 +510,27 @@ fn one_name_for_a_site() {
     assert!(crate::door::split("https://router.example.org./").is_none());
 }
 
+/// The pass nginx hands to the helper, if there is one.
+async fn pass(p: &Porter, cookie: String, url: &str) -> Option<String> {
+    told(p, cookie, url, "x-porter-pass").await
+}
+
+/// What nginx is told about whoever has this cookie, in one header.
+pub async fn told(p: &Porter, cookie: String, url: &str, header: &str) -> Option<String> {
+    let r = Request::builder()
+        .uri("/api/authz/auth-request")
+        .header("x-real-ip", AWAY)
+        .header("cookie", cookie)
+        .header("x-original-url", url)
+        .header("x-original-method", "GET");
+    let mut r = r.body(Body::empty()).unwrap();
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    r.extensions_mut().insert(ConnectInfo(peer));
+    let r = p.router.clone().oneshot(r).await.unwrap();
+    let given = r.headers().get(header);
+    given.map(|v| v.to_str().unwrap().to_string())
+}
+
 #[tokio::test]
 async fn a_pass_for_the_helper_and_only_with_a_session() {
     const KEY: &str = "0123456789abcdef0123456789abcdef";
@@ -483,27 +541,69 @@ async fn a_pass_for_the_helper_and_only_with_a_session() {
     let mut b = p.browser(AWAY);
     b.sign_in("ana", "right password", "").await;
     let site = b.jar[SITE].clone();
-    let pass = |cookie: String, url: &'static str| {
-        let r = Request::builder()
-            .uri("/api/authz/auth-request")
-            .header("x-real-ip", AWAY)
-            .header("cookie", cookie)
-            .header("x-original-url", url)
-            .header("x-original-method", "GET");
-        let mut r = r.body(Body::empty()).unwrap();
-        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        r.extensions_mut().insert(ConnectInfo(peer));
-        let router = p.router.clone();
-        async move {
-            let r = router.oneshot(r).await.unwrap();
-            r.headers()
-                .get("x-porter-pass")
-                .map(|v| v.to_str().unwrap().to_string())
-        }
-    };
-    let given = pass(format!("{SITE}={site}"), PHOTOS).await.unwrap();
+    let given = pass(&p, format!("{SITE}={site}"), PHOTOS).await.unwrap();
     let who = ::inside::open_pass(KEY, "photos.example.org", &given, crate::app::now()).unwrap();
     assert_eq!((&who.user[..], who.factors), ("ana", 1));
-    assert_eq!(pass(format!("{SITE}={site}"), ROUTER).await, None, "refused there");
-    assert_eq!(pass(String::new(), "https://open.example.org/").await, None, "nobody");
+    assert_eq!(pass(&p, format!("{SITE}={site}"), ROUTER).await, None, "refused there");
+    assert_eq!(
+        pass(&p, String::new(), "https://open.example.org/").await,
+        None,
+        "nobody"
+    );
+}
+
+/// Any page can load this in its visitors' browsers: they must not get their address banned for it.
+#[tokio::test]
+async fn another_page_cannot_get_a_visitor_banned() {
+    let p = porter().await;
+    log();
+    for (site, line) in [(Some("cross-site"), false), (Some("none"), true), (None, true)] {
+        for page in ["join", "reset", "confirm"] {
+            let r = Request::get(format!("/{page}?code=guess")).header("x-real-ip", AWAY);
+            let r = site.iter().fold(r, |r, s| r.header("sec-fetch-site", *s));
+            assert_eq!(p.send(r, String::new()).await.status, 404);
+            let said = log();
+            assert_eq!(
+                said.contains("sign-in refused: a link that does not work"),
+                line,
+                "{site:?} {said}"
+            );
+        }
+    }
+}
+
+/// Somebody took a name with an invite, and later the configuration means another person by it.
+#[tokio::test]
+async fn what_is_written_for_a_name_is_not_for_who_took_it() {
+    let mut cfg = example();
+    let ana = json!([{"name": "ana", "groups": ["admin"]}]);
+    cfg.people = serde_json::from_value(ana).unwrap();
+    let rules = json!({"default_policy": "deny", "rules": [
+        {"domain": "photos.example.org", "policy": "one_factor", "subject": "group:user"},
+        {"domain": "router.example.org", "policy": "one_factor", "subject": "user:ana"},
+    ]});
+    cfg.rules = serde_json::from_value(rules).unwrap();
+    let mut p = porter_with(cfg).await;
+    p.router = Router::new();
+    Arc::get_mut(&mut p.app).expect("the router is gone").pass_key = Some("0123456789abcdef0123456789abcdef".into());
+    p.router = router(p.app.clone());
+    p.sql("UPDATE people SET invite = 'i' WHERE name = 'ana'").await;
+    p.app.follow().await.expect("it starts");
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let site = format!("{SITE}={}", b.jar[SITE]);
+    assert_eq!(b.open(PHOTOS).await.status, 200, "what they had");
+    assert_eq!(b.open(ROUTER).await.status, 403);
+    assert_eq!(
+        pass(&p, site.clone(), PHOTOS).await,
+        None,
+        "the helper has names of its own"
+    );
+    crate::links::print(&p.app, "bob", Purpose::Recover)
+        .await
+        .expect("recover works");
+    // The one it means.
+    p.sql("UPDATE people SET listed = 1 WHERE name = 'ana'").await;
+    assert_eq!(b.open(ROUTER).await.status, 200);
+    assert!(pass(&p, site, PHOTOS).await.is_some());
 }

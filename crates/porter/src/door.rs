@@ -81,7 +81,8 @@ pub async fn authz(State(a): State<Shared>, ConnectInfo(p): ConnectInfo<SocketAd
     };
     if let (Answer::Open, Some((s, p))) = (answer, session) {
         tell_who(&mut r, &p)?;
-        if let Some(key) = &a.pass_key {
+        // A helper has a list by name of its own.
+        if let Some(key) = a.pass_key.as_ref().filter(|_| !a.mistaken(&p.name, p.configured)) {
             let pass = Pass {
                 user: p.name,
                 factors: if s.second_at.is_some() { 2 } else { 1 },
@@ -100,7 +101,7 @@ pub fn tell_who(r: &mut Response, p: &people::Person) -> Result<()> {
     for (k, v) in [
         ("remote-user", &p.name[..]),
         ("remote-name", p.shown()),
-        ("remote-groups", &p.groups.join(",")),
+        ("remote-groups", &p.groups.told_to_apps().join(",")),
         ("remote-email", p.sure_email().unwrap_or_default()),
     ] {
         r.headers_mut().insert(k, HeaderValue::from_bytes(v.as_bytes())?);

@@ -56,6 +56,8 @@ struct Fake {
     no_policy: bool,
     /// So does taking an account back.
     no_delete: bool,
+    /// Answers that there is nobody.
+    empty: bool,
     /// Makes the account, and the answer never arrives.
     answer_lost: bool,
     trouble: Trouble,
@@ -204,6 +206,9 @@ async fn fake_jellyfin(f: Shared) -> SocketAddr {
                     if token_of(&h) != KEY {
                         return Err(StatusCode::UNAUTHORIZED);
                     }
+                    if f.empty {
+                        return Ok(Json(Vec::new()));
+                    }
                     let made = f.made.values().map(|m| m.0.as_str());
                     Ok(Json(
                         USERS
@@ -318,7 +323,16 @@ fn pass(who: &str) -> String {
 struct Inner {
     people: BTreeMap<String, (Person, String)>,
     down: bool,
+    /// What the gate said last about Jellyfin's accounts.
+    said: inside::Accounts,
+    /// Was it said of each password that they were here before?
+    known: Vec<bool>,
     new_devices: Vec<String>,
+    /// Removed; taken off once the gate says it is done.
+    gone: Vec<inside::Gone>,
+    ended: Vec<inside::Ended>,
+    /// The next word about them gets lost.
+    deaf: bool,
 }
 
 /// `porter serve` on its inner address.
@@ -344,7 +358,14 @@ impl FakePorter {
         self.inner().people.insert(name.into(), (p, password.into()));
     }
 
-    async fn answer(self, uri: axum::http::Uri, h: HeaderMap, Json(q): Json<Value>) -> Result<Json<Value>, StatusCode> {
+    async fn answer(
+        self,
+        m: axum::http::Method,
+        uri: axum::http::Uri,
+        h: HeaderMap,
+        q: Bytes,
+    ) -> Result<Json<Value>, StatusCode> {
+        let q: Value = serde_json::from_slice(&q).unwrap_or_default();
         assert_eq!(h[inside::KEY], PORTER_KEY);
         let mut i = self.inner();
         if i.down {
@@ -352,8 +373,26 @@ impl FakePorter {
         }
         let name = q["name"].as_str().unwrap_or_default();
         Ok(Json(match uri.path() {
-            "/inside/people" => json!(i.people.values().map(|p| &p.0).collect::<Vec<_>>()),
-            "/inside/password" => json!(i.people.get(name).is_some_and(|p| q["password"] == p.1)),
+            "/inside/people" => {
+                if !q.is_null() {
+                    i.said = serde_json::from_value(q).unwrap();
+                }
+                json!(i.people.values().map(|p| &p.0).collect::<Vec<_>>())
+            }
+            "/inside/password" => {
+                i.known.push(q["known"] == true);
+                json!(i.people.get(name).is_some_and(|p| q["password"] == p.1))
+            }
+            "/inside/gone" if m == axum::http::Method::GET => json!(i.gone),
+            "/inside/gone" => {
+                if std::mem::take(&mut i.deaf) {
+                    return Err(StatusCode::BAD_GATEWAY);
+                }
+                let e: inside::Ended = serde_json::from_value(q).unwrap();
+                i.gone.retain(|g| !(e.done && g.name == e.name && g.how == e.how));
+                i.ended.push(e);
+                json!(true)
+            }
             "/inside/new-device" => {
                 i.new_devices.push(name.into());
                 Value::Null
@@ -362,9 +401,32 @@ impl FakePorter {
         }))
     }
 
+    /// The owner removes them.
+    fn remove(&self, name: &str, how: inside::How) {
+        let mut i = self.inner();
+        let known_as = i.people.remove(name).and_then(|p| p.0.known_as);
+        i.gone.retain(|g| g.name != name);
+        i.gone.push(inside::Gone {
+            id: format!("id-{name}"),
+            name: name.into(),
+            known_as,
+            groups: Vec::new(),
+            how,
+            at: 1,
+            apps: vec!["Jellyfin".into()],
+        });
+    }
+
+    /// What the gate said since: done or not, and the words with it.
+    fn heard(&self) -> Vec<(bool, String)> {
+        let all = std::mem::take(&mut self.inner().ended);
+        let text = |e: inside::Ended| (e.done, e.error.or(e.note).unwrap_or_default());
+        all.into_iter().map(text).collect()
+    }
+
     async fn serve(&self) -> SocketAddr {
         let me = self.clone();
-        serve(axum::Router::new().fallback(move |u, h, q| me.answer(u, h, q))).await
+        serve(axum::Router::new().fallback(move |m, u, h, q| me.answer(m, u, h, q))).await
     }
 }
 
@@ -950,7 +1012,7 @@ async fn with_people() -> (T, FakePorter) {
         part.people,
         &dir.join("state.json"),
         porter,
-        vec!["bob".into(), "alice".into()],
+        [("bob".into(), "bob".into()), ("alice".into(), "alice".into())].into(),
     )
     .unwrap();
     t.app = axum::Router::new();
@@ -1018,7 +1080,7 @@ async fn a_porter_name_never_takes_over_a_jellyfin_account() {
     let p = t.state.people.as_ref().unwrap();
     for n in ["bob", "alice", "root", "carol"] {
         let e = p.known(&t.state.jellyfin, &t.state.state, n).await.unwrap();
-        assert!(matches!(e, crate::people::Entry::Refused(_)), "{n}");
+        assert!(!matches!(e, crate::people::Entry::Welcome(_)), "{n}");
     }
     // And carol is not locked out by somebody taking her name.
     t.login("carol", "pw-carol", OUTSIDE).await.token();
@@ -1106,6 +1168,7 @@ async fn a_guest_has_three_devices() {
         .token();
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     assert_eq!(dir.inner().new_devices, ["gus"; 4]);
+    assert_eq!(dir.inner().known, [false, true, true, true, true], "the address, then");
 }
 
 #[tokio::test]
@@ -1121,7 +1184,7 @@ async fn guessing_is_stopped() {
     let mut all = tokio::task::JoinSet::new();
     for _ in 0..60 {
         let t = t.clone();
-        all.spawn(async move { t.login("carol", "nope", "203.0.113.99").await.status });
+        all.spawn(async move { t.login("bob", "nope", "203.0.113.99").await.status });
     }
     let tried = all.join_all().await.iter().filter(|s| **s == 401).count();
     assert_eq!(tried, 20);
@@ -1277,7 +1340,10 @@ async fn a_code_from_before_a_sign_out_everywhere_is_dead() {
 #[tokio::test]
 async fn an_account_from_before_is_linked() {
     let (t, dir) = with_people().await;
-    let policy = json!({ "IsAdministrator": false, "IsDisabled": false, "EnableAllFolders": true });
+    let policy = json!({ "IsAdministrator": false, "IsDisabled": false, "EnableAllFolders": true, "Other": 7,
+        "EnableContentDeletionFromFolders": ["f1"], "EnableLiveTvManagement": true, "EnableCollectionManagement": true,
+        "EnableSubtitleManagement": true, "EnableLyricManagement": true, "EnableRemoteControlOfOtherUsers": true,
+        "EnableSharedDeviceControl": true });
     t.jf.lock().unwrap().made.insert("0d".into(), ("dora".into(), policy));
     t.login("dora", "pw-dora", OUTSIDE).await.token();
     let known = |name: &str, account: &str| {
@@ -1286,7 +1352,14 @@ async fn an_account_from_before_is_linked() {
     };
     known("cleo", "Dora");
     t.follow().await;
-    assert_eq!(t.policy("dora")["EnabledFolders"], json!(["f1"]));
+    assert_eq!(
+        t.policy("dora"),
+        json!({ "IsAdministrator": false, "IsDisabled": false, "EnableAllFolders": false, "Other": 7, "EnabledFolders": ["f1"],
+            "EnableContentDeletion": false, "EnableContentDownloading": true,
+            "EnableContentDeletionFromFolders": [], "EnableLiveTvManagement": false, "EnableCollectionManagement": false,
+            "EnableSubtitleManagement": false, "EnableLyricManagement": false, "EnableRemoteControlOfOtherUsers": false,
+            "EnableSharedDeviceControl": false })
+    );
     assert_eq!(t.login("dora", "pw-dora", OUTSIDE).await.status, 401, "past porter");
     // However it is spelled: the fake reads a long s as an s, as some comparisons do.
     assert_eq!(
@@ -1305,6 +1378,54 @@ async fn an_account_from_before_is_linked() {
         assert_eq!(t.login(&name, "dir", OUTSIDE).await.status, 401, "{account}");
     }
     assert_eq!(t.jf.lock().unwrap().made.len(), 1);
+}
+
+/// The administrators of the configuration are in the groups of the libraries too: nothing changes for them.
+#[tokio::test]
+async fn a_listed_administrator_stays_one() {
+    log();
+    let (t, dir) = with_people().await;
+    for name in ["alice", "bob"] {
+        dir.with(name, "dir", &["active", "jellyfin-1", "jellyfin-2"]);
+        // Even if porter had one chosen for them.
+        dir.inner().people.get_mut(name).unwrap().0.known_as = Some("carol".into());
+    }
+    let before = t.jf.lock().unwrap().user("alice");
+    for _ in 0..2 {
+        t.follow().await;
+    }
+    let code = t.state.codes.new_for("alice", crate::unix_now());
+    let tok = t.login("alice", &code, OUTSIDE).await.token();
+    t.follow().await;
+    assert_eq!(t.code("GET", "/Items", OUTSIDE, Some(&tok)).await, 204);
+    t.login("bob", "pw-bob", HOME).await.token();
+    let jf = t.jf.lock().unwrap();
+    assert_eq!(jf.user("alice"), before);
+    assert!(
+        jf.made.is_empty() && jf.disabled.is_empty(),
+        "no account made or changed"
+    );
+    drop(jf);
+    let people = t.state.people.as_ref().unwrap();
+    for name in ["alice", "bob"] {
+        assert_eq!(people.account_of(name), None, "no link");
+    }
+    let said = log();
+    assert!(!said.contains("not linked") && !said.contains("ERROR"), "{said}");
+}
+
+/// Porter hears who has an account already, also one the configuration gives them: nobody chooses for those.
+#[tokio::test]
+async fn porter_hears_who_has_an_account() {
+    let (t, dir) = with_people().await;
+    t.login("ana", "dir-ana", OUTSIDE).await.token();
+    t.follow().await;
+    let said = dir.inner().said.clone();
+    for (name, there) in [("ana", "ana"), ("bob", "bob"), ("alice", "Alice")] {
+        assert_eq!(said.has.get(name).map(|n| &n[..]), Some(there), "{said:?}");
+        assert!(!said.free.contains(&there.to_string()), "{said:?}");
+    }
+    assert!(!said.has.contains_key("gus"), "none yet: {said:?}");
 }
 
 /// Before signing in, everything is answered here: Jellyfin sees nothing of what a stranger sends.
@@ -1367,4 +1488,294 @@ async fn jellyfin_away_is_said_at_once() {
         assert_eq!(r.status, 502);
     }
     assert_eq!(t.jf.lock().unwrap().seen.len(), 1, "not asked again and again");
+}
+
+thread_local! {
+    static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps what each thread writes to the log: a test has one of its own.
+struct Pen;
+
+impl std::io::Write for Pen {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|l| l.extend(b));
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What this test wrote since it asked last.
+fn log() -> String {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| {
+        let to = tracing_subscriber::fmt().with_ansi(false).with_writer(|| Pen);
+        tracing::subscriber::set_global_default(to.finish()).unwrap();
+    });
+    String::from_utf8(LOG.take()).unwrap()
+}
+
+/// Any page can have its visitor's browser send a sign-in: that must not get their address banned.
+#[tokio::test]
+async fn another_page_cannot_get_a_visitor_banned() {
+    let t = setup(&[]).await;
+    log();
+    let body = |pw: &str| json!({ "Username": "bob", "Pw": pw }).to_string();
+    let ours = t.state.cfg.public_origin.clone();
+    let evil = "https://evil.example";
+    let at = "/Users/AuthenticateByName";
+    for _ in 0..30 {
+        for h in [
+            &[("origin", evil), ("sec-fetch-site", "cross-site")][..],
+            &[("origin", evil)],
+            &[("origin", ours.as_str()), ("sec-fetch-site", "same-site")],
+        ] {
+            assert_eq!(t.send("POST", at, OUTSIDE, h, body("guess")).await.status, 403);
+        }
+    }
+    let count = || log().matches("sign-in refused").count();
+    assert_eq!(count(), 0);
+    // An app in a television's own page: it may sign in, and a mistake is not counted for a ban.
+    let tv = [("origin", "null"), ("sec-fetch-site", "cross-site")];
+    assert_eq!(t.send("POST", at, OUTSIDE, &tv, body("guess")).await.status, 401);
+    assert_eq!(count(), 0);
+    assert_eq!(t.send("POST", at, OUTSIDE, &tv, body("pw-bob")).await.status, 200);
+    let web = [("origin", ours.as_str()), ("sec-fetch-site", "same-origin")];
+    for h in [&[][..], &web] {
+        assert_eq!(t.send("POST", at, OUTSIDE, h, body("guess")).await.status, 401);
+        assert_eq!(count(), 1);
+        assert_eq!(
+            t.send("POST", at, OUTSIDE, h, body("pw-bob")).await.status,
+            200,
+            "no try was used up"
+        );
+    }
+}
+
+/// From many places at one account: they are stopped, and nobody who was here before is.
+#[tokio::test]
+async fn strangers_cannot_lock_an_administrator_out() {
+    let t = setup(&[]).await;
+    let tok = t.login("root", "pw-root", HOME).await.token();
+    assert_eq!(t.code("GET", "/Users/Me", HOME, Some(&tok)).await, 204);
+    let try_it = async |name: &str, pw: &str, from: &str, device: &str| {
+        let body = json!({ "Username": name, "Pw": pw }).to_string();
+        let dev = DEVICE.replace("d1", device);
+        let h = [("authorization", dev.as_str())];
+        let r = t.send("POST", "/Users/AuthenticateByName", from, &h, body).await;
+        r.status.as_u16()
+    };
+    for name in ["root", "alice", "carol"] {
+        let mut tried = 0;
+        log();
+        for n in 0..60 {
+            let from = format!("2001:db8:{n:x}::1");
+            tried += u32::from(try_it(name, "guess", &from, &format!("x{n}")).await == 401);
+        }
+        assert_eq!(tried, 30, "{name}");
+        assert_eq!(
+            log().matches("sign-in refused").count(),
+            30,
+            "a full account is no reason for a ban"
+        );
+    }
+    assert_eq!(try_it("carol", "pw-carol", "198.51.100.9", "new").await, 429);
+    // Whoever was here before: the same device, or a new one at the same address.
+    assert_eq!(try_it("root", "pw-root", HOME, "d1").await, 200);
+    assert_eq!(try_it("root", "pw-root", HOME, "new").await, 200);
+    // And from anywhere, a code made in the browser.
+    let code = t.state.codes.new_for("alice", crate::unix_now());
+    assert_eq!(try_it("alice", &code, "198.51.100.9", "new").await, 200);
+}
+
+/// A code is right even while the account's tries are used up: so guessing at one must count, or it has no end.
+#[tokio::test]
+async fn codes_are_not_guessed_without_end() {
+    let (t, dir) = with_people().await;
+    let try_it = async |name: &str, pw: &str, from: &str| {
+        let body = json!({ "Username": name, "Pw": pw }).to_string();
+        let dev = DEVICE.replace("d1", "never-seen");
+        let h = [("authorization", dev.as_str())];
+        let r = t.send("POST", "/Users/AuthenticateByName", from, &h, body).await;
+        r.status.as_u16()
+    };
+    let code = |name: &str| t.state.codes.new_for(name, crate::unix_now());
+    for n in 0..30 {
+        assert_eq!(try_it("alice", "guess", &format!("2001:db8:{n:x}::1")).await, 401);
+    }
+    // No code to guess at: an honest try that could not be made costs the address nothing.
+    for _ in 0..50 {
+        assert_eq!(try_it("alice", "pw-alice", "198.51.100.9").await, 429);
+    }
+    assert_eq!(try_it("carol", "pw-carol", "198.51.100.9").await, 200);
+    // One address: 20 guesses, and then the right one is too late, there only.
+    let good = code("alice");
+    for _ in 0..500 {
+        assert_eq!(try_it("alice", "WRONGONE", "198.51.100.9").await, 429);
+    }
+    assert_eq!(try_it("alice", &good, "198.51.100.9").await, 429);
+    assert_eq!(try_it("alice", &good, "198.51.100.10").await, 200);
+    // While porter does not answer, passwords cannot be tried either, but codes can.
+    t.login("ana", "dir-ana", OUTSIDE).await.token();
+    let good = code("ana");
+    dir.inner().down = true;
+    for n in 0..25 {
+        let want = if n < 20 { 502 } else { 429 };
+        assert_eq!(try_it("ana", "WRONGONE", "198.51.100.11").await, want, "{n}");
+    }
+    dir.inner().down = false;
+    assert_eq!(try_it("ana", &good, "198.51.100.11").await, 429);
+    assert_eq!(try_it("ana", &good, "198.51.100.12").await, 200);
+}
+
+/// Archived: locked, with everything kept. Then deleted, by the id of the account that was theirs.
+#[tokio::test]
+async fn the_removed_are_locked_or_deleted() {
+    use inside::How::{Archive, Delete};
+    let (t, dir) = with_people().await;
+    let there = |name: &str| t.jf.lock().unwrap().made.values().any(|m| m.0 == name);
+    let tok = t.login("ana", "dir-ana", OUTSIDE).await.token();
+    dir.remove("ana", Archive);
+    t.follow().await;
+    assert_eq!(t.policy("ana")["IsDisabled"], true);
+    assert_eq!(t.code("GET", "/Items", OUTSIDE, Some(&tok)).await, 401);
+    assert_eq!(dir.heard(), [(true, String::new())]);
+    // Jellyfin does not do it: said, and tried again.
+    dir.remove("ana", Delete);
+    t.jf.lock().unwrap().no_delete = true;
+    t.follow().await;
+    let heard = dir.heard();
+    assert!(there("ana") && !heard[0].0 && heard[0].1.contains("500"), "{heard:?}");
+    t.jf.lock().unwrap().no_delete = false;
+    // A list without anybody is a mistake of Jellyfin's, and no proof that the account is gone.
+    t.jf.lock().unwrap().empty = true;
+    let people = t.state.people.as_ref().unwrap();
+    assert!(people.follow(&t.state.jellyfin, &t.state.state).await.is_err());
+    assert!(dir.heard().iter().all(|h| !h.0));
+    t.jf.lock().unwrap().empty = false;
+    assert_eq!(
+        t.state.people.as_ref().unwrap().account_of("ana").as_deref(),
+        Some("ana")
+    );
+    // Done, but porter did not hear it.
+    dir.inner().deaf = true;
+    t.follow().await;
+    assert!(!there("ana") && dir.heard().is_empty());
+    // Somebody else has that name in Jellyfin by the time it is said again.
+    let policy = json!({ "IsAdministrator": false, "IsDisabled": false });
+    t.jf.lock().unwrap().made.insert("0a".into(), ("ana".into(), policy));
+    t.follow().await;
+    assert_eq!(dir.heard(), [(true, "no account of theirs there".into())]);
+    assert!(there("ana"), "never by name");
+    // gus: deleted in Jellyfin, and the gate stopped before it forgot whose it was.
+    t.login("gus", "dir-gus", OUTSIDE).await.token();
+    t.jf.lock().unwrap().made.retain(|_, m| m.0 != "gus");
+    dir.remove("gus", Delete);
+    t.follow().await;
+    assert_eq!(dir.heard(), [(true, "the account was gone already".into())]);
+    assert_eq!(t.state.people.as_ref().unwrap().account_of("gus"), None);
+}
+
+#[tokio::test]
+async fn whose_account_is_never_deleted() {
+    use inside::How::Delete;
+    let (t, dir) = with_people().await;
+    // One of the configuration, one nobody linked.
+    for (name, why) in [("bob", "configuration"), ("carol", "no account of theirs")] {
+        dir.remove(name, Delete);
+        t.follow().await;
+        assert!(dir.heard()[0].1.contains(why), "{name}");
+        dir.inner().gone.clear();
+    }
+    // Made an administrator in Jellyfin since.
+    t.login("ana", "dir-ana", OUTSIDE).await.token();
+    let admin = |yes: bool| {
+        let mut jf = t.jf.lock().unwrap();
+        jf.made.values_mut().find(|m| m.0 == "ana").unwrap().1["IsAdministrator"] = yes.into();
+    };
+    admin(true);
+    dir.remove("ana", Delete);
+    t.follow().await;
+    let heard = dir.heard();
+    assert!(!heard[0].0 && heard[0].1.contains("administrator"), "{heard:?}");
+    assert_eq!(t.jf.lock().unwrap().made.len(), 1);
+    admin(false);
+    t.follow().await;
+    assert!(dir.heard()[0].0 && t.jf.lock().unwrap().made.is_empty());
+    // There before them, and porter, which asks the owner about that, does not know.
+    let policy = json!({ "IsAdministrator": false, "IsDisabled": false });
+    t.jf.lock().unwrap().made.insert("0d".into(), ("dora".into(), policy));
+    dir.with("cleo", "dir", &["active", "jellyfin-1"]);
+    dir.inner().people.get_mut("cleo").unwrap().0.known_as = Some("dora".into());
+    t.follow().await;
+    dir.remove("cleo", Delete);
+    let known = dir.inner().gone[0].known_as.take();
+    t.follow().await;
+    let heard = dir.heard();
+    assert!(!heard[0].0 && heard[0].1.contains("before"), "{heard:?}");
+    dir.inner().gone[0].known_as = known;
+    t.follow().await;
+    assert!(dir.heard()[0].0 && t.jf.lock().unwrap().made.is_empty());
+}
+
+/// An administrator's account is not touched, but what came through the gate ends, and the owner hears why the rest did not.
+#[tokio::test]
+async fn an_administrator_since_is_signed_out_here() {
+    let (t, dir) = with_people().await;
+    let tok = t.login("ana", "dir-ana", OUTSIDE).await.token();
+    let policy = |t: &T| t.policy("ana");
+    t.jf.lock().unwrap().made.values_mut().next().unwrap().1["IsAdministrator"] = true.into();
+    let people = t.state.people.as_ref().unwrap();
+    t.follow().await;
+    assert!(people.news().is_empty(), "nothing wrong while they may");
+    let before = policy(&t);
+    dir.with("ana", "dir-ana", &["jellyfin-1"]);
+    t.follow().await;
+    assert_eq!(policy(&t), before);
+    assert_eq!(t.code("GET", "/Items", OUTSIDE, Some(&tok)).await, 401);
+    let news = people.news();
+    assert!(
+        news.len() == 1 && news[0].starts_with("ana: ") && news[0].contains("administrator"),
+        "{news:?}"
+    );
+    t.follow().await;
+    assert!(people.news().is_empty(), "once");
+}
+
+/// A name in the configuration that Jellyfin does not have (any more) must not keep anybody in the other libraries.
+#[tokio::test]
+async fn a_library_that_is_missing() {
+    let (mut t, dir) = with_people().await;
+    t.app = axum::Router::new();
+    let people = Arc::get_mut(&mut t.state).unwrap().people.as_mut().unwrap();
+    for (group, all) in [
+        ("two", &["Films", "Private", "Gone"][..]),
+        ("one", &["Films", "Gone"]),
+        ("none", &["Gone"]),
+    ] {
+        let all = all.iter().map(|l| (*l).to_string()).collect();
+        people.cfg.groups.insert(group.into(), all);
+    }
+    t.app = router(t.state.clone());
+    // The first time with those that are there.
+    dir.with("ana", "dir-ana", &["active", "two"]);
+    t.login("ana", "dir-ana", OUTSIDE).await.token();
+    assert_eq!(t.policy("ana")["EnabledFolders"], json!(["f1", "p1"]));
+    dir.with("ana", "dir-ana", &["active", "one"]);
+    for told in [1, 0] {
+        t.follow().await;
+        assert_eq!(
+            t.policy("ana")["EnabledFolders"],
+            json!(["f1"]),
+            "taken away all the same"
+        );
+        assert_eq!(t.state.people.as_ref().unwrap().news().len(), told);
+    }
+    // With none of theirs, no account.
+    dir.with("eva", "dir-eva", &["active", "none"]);
+    assert_eq!(t.login("eva", "dir-eva", OUTSIDE).await.status, 502);
+    assert_eq!(t.jf.lock().unwrap().made.len(), 1);
 }

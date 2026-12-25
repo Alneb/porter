@@ -3,7 +3,7 @@
 //! it is for is part of finding it (12).
 
 use anyhow::Result;
-use store::{OptionalExtension, Secret, Transaction, params};
+use store::{DAY, OptionalExtension, Secret, Transaction, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Purpose {
@@ -34,25 +34,45 @@ pub struct Link {
     pub data: String,
 }
 
-/// A newer one of the same kind replaces the older.
+/// `data` of a link for a new password that somebody asked for who is not signed in: anybody can.
+const ASKED: &str = "asked";
+/// One mail in five minutes, and five in a day: a stranger must not fill the mailbox.
+const APART: i64 = 300;
+const A_DAY: i64 = 5;
+
+/// A newer one of the same kind replaces the older, but not those that were asked for.
 pub fn make(t: &Transaction, p: Purpose, about: &str, data: &str, until: i64) -> Result<Secret> {
     let s = Secret::new()?;
     t.execute(
-        "DELETE FROM links WHERE purpose = ?1 AND about = ?2",
-        params![p.name(), about],
+        "DELETE FROM links WHERE purpose = ?1 AND about = ?2 AND data <> ?3",
+        params![p.name(), about, ASKED],
     )?;
+    add(t, &s, p, about, data, until)?;
+    Ok(s)
+}
+
+fn add(t: &Transaction, s: &Secret, p: Purpose, about: &str, data: &str, until: i64) -> Result<()> {
     t.execute(
         "INSERT INTO links (hash, purpose, about, data, until) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![s.hash(), p.name(), about, data, until],
     )?;
-    Ok(s)
+    Ok(())
 }
 
-/// Is there one that lasts beyond `after`?
-pub fn pending(t: &Transaction, p: Purpose, about: &str, after: i64) -> Result<bool> {
-    let q = "SELECT count(*) FROM links WHERE purpose = ?1 AND about = ?2 AND until > ?3";
-    let n: i64 = t.query_row(q, params![p.name(), about, after], |r| r.get(0))?;
-    Ok(n > 0)
+/// A link for a new password, for whoever says they forgot theirs. It touches no other link: those asked for
+/// before and the owner's stay good until a password is set. `None`: enough of them today, or one just now.
+pub fn ask(t: &Transaction, person: &str, now: i64) -> Result<Option<Secret>> {
+    let q = "SELECT count(*), coalesce(max(until), 0) FROM links
+             WHERE purpose = ?1 AND about = ?2 AND data = ?3 AND until > ?4";
+    let p = Purpose::NewPassword;
+    let read = |r: &store::sqlite::Row| Ok((r.get(0)?, r.get(1)?));
+    let (n, last): (i64, i64) = t.query_row(q, params![p.name(), person, ASKED, now], read)?;
+    if n >= A_DAY || last > now + DAY - APART {
+        return Ok(None);
+    }
+    let s = Secret::new()?;
+    add(t, &s, p, person, ASKED, now + DAY)?;
+    Ok(Some(s))
 }
 
 /// For showing the page.

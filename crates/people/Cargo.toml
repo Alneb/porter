@@ -12,6 +12,7 @@ publish.workspace = true
 anyhow.workspace = true
 signin.workspace = true
 store.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

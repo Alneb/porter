@@ -76,7 +76,11 @@ fn build(cfg: config::Config) -> Result<http::App> {
     let porter = Arc::new(porter::Porter::new(&cfg.porter_url, &cfg.porter_key_file)?);
     let people = match &cfg.people {
         Some(p) => {
-            let listed = cfg.accounts.iter().map(|a| a.jellyfin.clone()).collect();
+            let listed = cfg
+                .accounts
+                .iter()
+                .map(|a| (a.person.clone(), a.jellyfin.to_lowercase()))
+                .collect();
             Some(people::People::open(
                 p.clone(),
                 &cfg.state_file,
@@ -94,7 +98,7 @@ fn build(cfg: config::Config) -> Result<http::App> {
         csrf: csrf::Csrf::default(),
         state: state::State::open(cfg.state_file.clone(), rules)?,
         codes: codes::Codes::default(),
-        brake: brake::Brake::new(20, 15 * 60),
+        guesses: brake::Guesses::default(),
         front: front::Front::default(),
         alerts: alerts::Alerts::new(notify.transpose()?),
         strangers: strangers::Strangers::default(),
@@ -114,10 +118,12 @@ async fn run(app: http::App) -> Result<()> {
             let mut minute = tokio::time::interval(std::time::Duration::from_secs(60));
             loop {
                 minute.tick().await;
-                if let Some(p) = &app.people
-                    && let Err(e) = p.follow(&app.jellyfin, &app.state).await
-                {
+                let Some(p) = &app.people else { return };
+                if let Err(e) = p.follow(&app.jellyfin, &app.state).await {
                     tracing::error!("following porter: {e:#}");
+                }
+                for what in p.news() {
+                    app.alerts.trouble(&what);
                 }
             }
         });

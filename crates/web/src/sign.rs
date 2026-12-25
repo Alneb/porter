@@ -14,7 +14,7 @@ pub enum Sorry {
     Key,
     Code,
     Pin,
-    /// The page was open too long, or the program restarted.
+    /// The session has ended or changed since the page was loaded.
     Stale,
     /// Told only after the right password.
     Waits,
@@ -52,7 +52,7 @@ pub fn sorry(l: &Look, s: Sorry) -> &str {
     }
 }
 
-/// `site`: the host it is for, shown so that nobody signs in for something they did not ask for.
+/// `site`: the host or the app it is for, shown so that nobody signs in for something they did not ask for.
 pub fn signin(l: &Look, site: Option<&str>, rd: &str, name: &str, say: Option<Sorry>) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     page(
@@ -253,6 +253,23 @@ pub fn refused(l: &Look, site: &str, rd: &str) -> Markup {
             p.lead { @if let Some(w) = &l.who { strong { (w) } " " }
                 (t("may not open", "no puede abrir")) " " strong { (site) } "." }
             a.btn.main.full href=(format!("/accounts?rd={}", encode(rd))) { (t("Use another account", "Usar otra cuenta")) }
+        },
+    )
+}
+
+/// Not signed in yet: the first time with name and password also shows that both are known.
+pub fn joined(l: &Look, name: &str) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let title = t("Your account is made", "Tu cuenta está creada");
+    page(
+        l,
+        Width::One,
+        title,
+        html! {
+            h1 { (title) }
+            p.lead { (t("Your name is", "Tu nombre es")) " " strong { (name) } ". "
+                (t("Sign in with it and the password you just chose.", "Entra con él y la contraseña que acabas de elegir.")) }
+            a.btn.main.full href="/signin" { (t("Sign in", "Entrar")) }
         },
     )
 }

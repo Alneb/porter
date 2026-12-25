@@ -80,8 +80,8 @@ struct Lease {
 struct Inner {
     tokens: HashMap<String, Token>,
     leases: HashMap<IpAddr, Lease>,
-    /// Home → who last used a token there, and when: outlives the lease, opens nothing.
-    homes: HashMap<IpAddr, (String, i64)>,
+    /// Home → who used a token there and when, the last one last: outlives the lease, opens nothing.
+    homes: HashMap<IpAddr, Vec<(String, i64)>>,
 }
 
 /// Why somebody who was refused is probably no stranger.
@@ -207,9 +207,11 @@ impl State {
             self.saver.soon();
         }
         if i.homes.len() > 1000 {
-            i.homes.retain(|_, (_, at)| now - *at < FAMILIAR);
+            i.homes.retain(|_, all| all.iter().any(|(_, at)| now - *at < FAMILIAR));
         }
-        i.homes.insert(home(ip), (user, now));
+        let here = i.homes.entry(home(ip)).or_default();
+        here.retain(|(u, at)| *u != user && now - *at < FAMILIAR);
+        here.push((user, now));
         let max = self.rules.max;
         if i.leases.len() > 1000 {
             i.leases.retain(|_, l| now - l.seen < max);
@@ -228,9 +230,23 @@ impl State {
             .values()
             .find(|t| !device_id.is_empty() && t.device_id == device_id);
         device.map(|t| Whose::Device(t.user.clone())).or_else(|| {
-            let (user, at) = i.homes.get(&home(ip))?;
+            let (user, at) = i.homes.get(&home(ip))?.last()?;
             (now - at < FAMILIAR).then(|| Whose::Home(user.clone()))
         })
+    }
+
+    /// Did this Jellyfin user sign in on this device or from this address before? What a client says of its device is
+    /// no proof: this only decides which count its wrong passwords go to.
+    pub fn known(&self, user: &str, device_id: &str, ip: IpAddr, now: i64) -> Option<String> {
+        let i = self.lock();
+        let same = |u: &str| u.to_lowercase() == user.to_lowercase();
+        let device = |t: &Token| !device_id.is_empty() && t.device_id == device_id && same(&t.user);
+        if i.tokens.values().any(device) {
+            return Some(format!("device {device_id}"));
+        }
+        let here = i.homes.get(&home(ip))?;
+        let lately = here.iter().any(|(u, at)| same(u) && now - at < FAMILIAR);
+        lately.then(|| format!("home {}", home(ip)))
     }
 
     /// May `ip` fetch media without a token? Watching renews the idle time, not the maximum.

@@ -162,7 +162,12 @@ impl Jellyfin {
         if s != StatusCode::OK {
             bail!("listing users answered {s}: is the API key valid?");
         }
-        serde_json::from_slice(&b).context("Jellyfin's user list")
+        let all: Vec<User> = serde_json::from_slice(&b).context("Jellyfin's user list")?;
+        if all.is_empty() {
+            // It always has its administrator: from this nobody may conclude that an account is gone.
+            bail!("Jellyfin says that it has no users at all");
+        }
+        Ok(all)
     }
 
     pub async fn user_named(&self, name: &str) -> Result<Option<User>> {

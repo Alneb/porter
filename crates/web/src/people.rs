@@ -15,13 +15,13 @@ pub struct Person {
     /// `active`, `paused` or `waiting`.
     pub state: &'static str,
     pub until: Option<i64>,
-    /// Names of what they may open.
-    pub opens: Vec<String>,
-    /// One factor is enough for those.
-    pub one_ok: bool,
+    /// What they were given, one per app: "Music: library". Not what comes with it.
+    pub given: Vec<String>,
+    /// Of these, those where a password is enough though more would be asked.
+    pub eased: Vec<String>,
     pub known_as: Option<String>,
-    /// Groups the pages do not give: the configuration did.
-    pub set: Vec<String>,
+    /// Groups the configuration gave them, and what comes with each.
+    pub set: Vec<(String, Vec<String>)>,
     pub sessions: usize,
     /// Asked for by the pages, not by the configuration: may be changed here.
     pub guest: bool,
@@ -29,12 +29,52 @@ pub struct Person {
     pub owner: bool,
 }
 
-/// Something the owner can tick.
-#[derive(Debug, Clone, Copy)]
-pub struct Give<'a> {
+/// One group that the owner can give.
+#[derive(Debug, Clone, Default)]
+pub struct Choice<'a> {
     pub group: &'a str,
     pub name: &'a str,
     pub about: &'a str,
+    pub ticked: bool,
+    /// They have it through these already: something to know, not to choose.
+    pub inside: Vec<String>,
+    /// What else comes with it, in other apps.
+    pub brings: Vec<String>,
+    /// With `Enough::Each`, if it asks for more: is a password enough all the same?
+    pub easy: Option<bool>,
+    /// Every group it includes, for the script.
+    pub has: Vec<&'a str>,
+}
+
+/// Is a password enough?
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Enough {
+    /// Nothing there asks for more.
+    #[default]
+    Always,
+    /// The owner says, once for the app.
+    Chosen(bool),
+    /// The owner says for each (`Choice::easy`).
+    Each,
+    /// What opens it too asks for more, so saying it would change nothing.
+    Never(Vec<String>),
+}
+
+/// An app and what can be given there.
+#[derive(Debug, Clone, Default)]
+pub struct Row<'a> {
+    pub app: &'a str,
+    /// Each includes the ones before it, so only one is chosen.
+    pub levels: bool,
+    pub all: Vec<Choice<'a>>,
+    pub enough: Enough,
+}
+
+impl Row<'_> {
+    /// Names its password choice and its levels in the form.
+    pub fn key(&self) -> &str {
+        self.all.first().map_or("", |c| c.group)
+    }
 }
 
 /// Accounts somebody may have had before, in an app that is not signed in to with porter alone.
@@ -43,25 +83,87 @@ pub struct Accounts {
     pub free: Vec<String>,
 }
 
+/// "library, comes with Friends"
+fn comes_with(l: &Look, name: &str, from: &[String]) -> Markup {
+    html! { (name) @if !name.is_empty() { ", " } (l.lang.t("comes with", "viene con")) " " (from.join(", ")) }
+}
+
+fn details(l: &Look, c: &Choice) -> Markup {
+    html! {
+        @if !c.about.is_empty() { small { (c.about) } }
+        @if !c.brings.is_empty() { small { (l.lang.t("Comes with:", "Incluye:")) " " (c.brings.join("; ")) "." } }
+    }
+}
+
+/// What they have in another way. It is sent too if it was ticked itself, so that it is there still when the other goes.
+fn fact(l: &Look, c: &Choice, name: &str) -> Markup {
+    html! { p.fact { (comes_with(l, name, &c.inside)) @if c.ticked { input type="hidden" name=(format!("gives:{}", c.group)) value="1"; } } }
+}
+
+/// The `data-` are for the script, which shows at once what else a tick brings; without it that is seen once sent.
+fn tick(l: &Look, r: &Row, c: &Choice) -> Markup {
+    let name = if c.name.is_empty() || c.name == r.app {
+        l.lang.t("May open it", "Puede abrirla")
+    } else {
+        c.name
+    };
+    let has = c.has.join("\n");
+    html! { label.pick data-group=(c.group) data-has=(has) data-name=(c.name) {
+        @if r.levels { input type="radio" name=(format!("level:{}", r.key())) value=(c.group) checked[c.ticked]; }
+        @else { input type="checkbox" name=(format!("gives:{}", c.group)) value="1" checked[c.ticked]; }
+        span { (name) (details(l, c)) }
+    }
+    @if let Some(yes) = c.easy { (enough(l, c.group, yes, Some(name))) } }
+}
+
+/// `of`: the one it is about, for who only hears the page.
+fn enough(l: &Look, key: &str, yes: bool, of: Option<&str>) -> Markup {
+    let text = l.lang.t("A password is enough", "Basta la contraseña");
+    let heard = of.map(|of| format!("{text}: {of}"));
+    html! { label.enough.own[of.is_some()] {
+        input type="checkbox" aria-label=[heard] name=(format!("one:{key}")) value="1" checked[yes]; (text)
+    } }
+}
+
+fn row(l: &Look, r: &Row) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let had = |c: &&Choice| !c.inside.is_empty();
+    // Of levels only the highest one says something.
+    let top = r.all.iter().rfind(had);
+    let chosen = r.all.iter().rfind(|c| c.ticked && c.inside.is_empty());
+    let free = r.all.iter().any(|c| c.inside.is_empty());
+    let id = format!("app-{}", r.key());
+    html! { div.app role="group" aria-labelledby=(id) {
+        div.name id=(id) { (r.app) }
+        div.set {
+            @if r.levels {
+                @if free { label.pick.none { input type="radio" name=(format!("level:{}", r.key())) value="" checked[chosen.is_none()];
+                    span { @match top { Some(c) => (comes_with(l, c.name, &c.inside)), None => (t("No", "No")) } } } }
+                @else if let Some(c) = top { p.fact { (comes_with(l, c.name, &c.inside)) } }
+                @for c in r.all.iter().filter(|c| c.ticked && !c.inside.is_empty()) { input type="hidden" name=(format!("gives:{}", c.group)) value="1"; }
+                @for c in r.all.iter().filter(|c| c.inside.is_empty()) { (tick(l, r, &Choice { ticked: chosen.is_some_and(|x| x.group == c.group), ..c.clone() })) }
+            } @else {
+                @for c in &r.all { @if c.inside.is_empty() { (tick(l, r, c)) } @else { (fact(l, c, if c.name == r.app { "" } else { c.name })) } }
+            }
+            @match &r.enough {
+                Enough::Chosen(yes) if free => (enough(l, r.key(), *yes, None)),
+                Enough::Never(from) if free => p.fact { (t("Asks for a code or key too, because of", "Pide también un código o una llave, por")) " " (from.join(", ")) },
+                _ => {}
+            }
+        }
+    } }
+}
+
 /// `accounts`: those to choose from, and the chosen one.
-fn boxes(
-    l: &Look,
-    titled: bool,
-    gives: &[Give],
-    has: &[String],
-    one_ok: bool,
-    accounts: Option<(&Accounts, &str)>,
-) -> Markup {
+fn rows(l: &Look, titled: bool, all: &[Row], accounts: Option<(&Accounts, &str)>) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     html! {
-        fieldset { @if titled { legend { (t("May open", "Podrá abrir")) } } @for g in gives {
-            label.pick { input type="checkbox" name=(format!("gives:{}", g.group)) value="1" checked[has.iter().any(|h| h == g.group)];
-                span { (g.name) @if !g.about.is_empty() { small { (g.about) } } } }
-        } }
-        label.pick { input type="checkbox" name="one_ok" value="1" checked[one_ok];
-            span { (t("A password is enough", "Basta la contraseña"))
-                small { (t("Unticked, these apps also ask for a code or key where the configuration says so.",
-                    "Sin marcar, estas apps piden además un código o una llave donde lo diga la configuración.")) } } }
+        @if titled { h2.part { (t("May open", "Podrá abrir")) } }
+        @if all.iter().any(|r| matches!(r.enough, Enough::Chosen(_) | Enough::Each)) {
+            p.about { (t("Where a password can be enough, a code or key is asked for too unless you tick it.",
+                "Donde puede bastar la contraseña, se pide también un código o una llave si no lo marcas.")) }
+        }
+        div.apps data-with=(t("comes with", "viene con")) { @for r in all { (row(l, r)) } }
         @if let Some((all, chosen)) = accounts {
             label.field { (t("Their account in", "Su cuenta en")) " " (all.app) select name="known_as" {
                     option value="" { (t("A new one", "Una nueva")) }
@@ -77,9 +179,10 @@ pub struct Invite {
     pub id: String,
     pub label: String,
     pub email: Option<String>,
-    pub opens: Vec<String>,
+    pub given: Vec<String>,
     pub places: u32,
     pub until: i64,
+    pub eased: Vec<String>,
 }
 
 fn back(l: &Look) -> Markup {
@@ -96,21 +199,30 @@ fn state(l: &Look, s: &str) -> Markup {
     html! { span.state.bad[bad] { (word) } }
 }
 
-fn about(l: &Look, p: &Person) -> Markup {
+/// `in_line`: all in one, for who has whole groups; the others have a line per app.
+fn facts(l: &Look, in_line: bool, given: &[String], eased: &[String], more: Markup) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     html! {
-        @if !p.set.is_empty() { (t("Groups:", "Grupos:")) " " (p.set.join(", ")) ". " }
-        @if !p.opens.is_empty() { (p.opens.join(", ")) "." } @else if p.set.is_empty() { (t("Opens nothing.", "No abre nada.")) }
-        @if let Some(u) = p.until { " " (t("Until", "Hasta el")) " " (day(l, u - 1)) "." }
+        @if given.is_empty() { span { (t("Opens nothing.", "No abre nada.")) } }
+        @else if in_line { span { (t("Groups:", "Grupos:")) " " (given.join("; ")) "." } }
+        @else { ul.opens { @for g in given { li { (g) } } } }
+        @if !eased.is_empty() { span { (t("Only a password for:", "Solo la contraseña para:")) " " (eased.join("; ")) "." } }
+        (more)
     }
 }
 
-pub fn list(l: &Look, all: &[Person], invites: &[Invite]) -> Markup {
+fn about(l: &Look, p: &Person) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let until = html! { @if let Some(u) = p.until { span { (t("Until", "Hasta el")) " " (day(l, u - 1)) "." } } };
+    facts(l, !p.guest, &p.given, &p.eased, until)
+}
+
+pub fn list(l: &Look, all: &[Person], invites: &[Invite], gone: &[Gone]) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     let row = |p: &Person| {
         html! { li.tiled {
             span.tile aria-hidden="true" { (initial(&p.name)) }
-            div.what { strong { (p.name) } (state(l, p.state)) span { (about(l, p)) } }
+            div.what { strong { (p.name) } (state(l, p.state)) (about(l, p)) }
             div.do {
                 @if p.state == "waiting" {
                     (act(l, "/people/remove", &p.id, t("Refuse", "Rechazar"), "link bad"))
@@ -137,7 +249,7 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite]) -> Markup {
             (part(t("Friends", "Amigos"), of(|p| p.guest && p.state != "waiting")))
             @if !invites.is_empty() { section { h2 { (t("Open invites", "Invitaciones abiertas")) " " small { (invites.len()) } } ul.rows {
                 @for i in invites { li {
-                    div.what { strong { (i.label) } span { (i.opens.join(", ")) ". "
+                    div.what { strong { (i.label) } (facts(l, false, &i.given, &i.eased, html! {})) span {
                         @if let Some(e) = &i.email { (t("Sent to", "Enviada a")) " " (e) ". " }
                         @else { (t("Places left:", "Plazas libres:")) " " (i.places) ". " }
                         (t("Until", "Hasta el")) " " (day(l, i.until)) "." } }
@@ -146,19 +258,22 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite]) -> Markup {
                 } }
             } } }
             (part(t("Members", "Miembros"), of(|p| !p.guest && p.state != "waiting")))
+            (removed(l, gone))
         },
     )
 }
 
-/// `gives`: group and name of everything the pages may give.
 /// What the forms offer.
 pub struct Offer<'a> {
-    pub gives: &'a [Give<'a>],
+    pub gives: &'a [Row<'a>],
+    /// To choose from, where that is still open.
     pub accounts: Option<&'a Accounts>,
+    /// The app, and the name of the account they have in it.
+    pub has: Option<(String, String)>,
     pub mail: bool,
 }
 
-pub fn one(l: &Look, p: &Person, has: &[String], o: &Offer, until: &str, say: Option<&str>) -> Markup {
+pub fn one(l: &Look, p: &Person, o: &Offer, until: &str, say: Option<&str>) -> Markup {
     let (gives, mail) = (o.gives, o.mail);
     let accounts = o.accounts.map(|a| (a, p.known_as.as_deref().unwrap_or_default()));
     let t = |en, es| l.lang.t(en, es);
@@ -180,11 +295,14 @@ pub fn one(l: &Look, p: &Person, has: &[String], o: &Offer, until: &str, say: Op
                 (bad(say))
             @if !p.set.is_empty() { section { h2 { (t("Groups", "Grupos")) }
                 p.about { (t("Set in the server's configuration, so not changed here.", "Puestos en la configuración del servidor: no se cambian aquí.")) }
-                ul.rows { @for g in &p.set { li { div.what { strong { (g) } } } } }
+                ul.rows { @for (g, with) in &p.set { li { div.what { strong { (g) }
+                    @if !with.is_empty() { span { (t("Comes with:", "Incluye:")) } ul.opens { @for w in with { li { (w) } } } } } } } }
             } }
+            @if let Some((app, name)) = &o.has { section { h2 { (t("Account in", "Cuenta en")) " " (app) }
+                ul.rows { li { div.what { strong { (name) } } } } } }
             @if !p.owner && !gives.is_empty() { section { h2 { @if p.set.is_empty() { (t("May open", "Puede abrir")) } @else { (t("May also open", "También puede abrir")) } }
                 form.form method="post" action="/people/opens" { (hidden(l, "")) input type="hidden" name="id" value=(p.id);
-                    (boxes(l, false, gives, has, p.one_ok, accounts))
+                    (rows(l, false, gives, accounts))
                     @if p.guest { label.field { (t("Until", "Hasta")) input type="date" name="until" value=(until);
                         small { (t("Empty: no end.", "Vacío: sin fin.")) } } }
                     button.btn.main { (t("Save", "Guardar")) }
@@ -223,20 +341,101 @@ pub fn one(l: &Look, p: &Person, has: &[String], o: &Offer, until: &str, say: Op
     )
 }
 
-pub fn sure(l: &Look, p: &Person) -> Markup {
+/// Somebody about to be removed, or removed and about to be deleted in the apps too.
+pub struct Removing {
+    pub id: String,
+    pub name: String,
+    pub archived: bool,
+    /// Where it happens without the owner.
+    pub apps: Vec<String>,
+    /// An account in an app that was there before them.
+    pub before: Option<String>,
+}
+
+pub fn sure(l: &Look, p: &Removing, say: Option<&str>) -> Markup {
     let t = |en, es| l.lang.t(en, es);
+    let action = if p.archived { "/people/gone" } else { "/people/remove" };
+    let title = if p.archived {
+        t("Delete in the apps", "Borrar en las apps")
+    } else {
+        t("Remove", "Eliminar")
+    };
+    let typed = html! {
+        @if let Some(b) = &p.before { p.warn { (t("The account", "La cuenta")) " " strong { (b) } " "
+            (t("existed before they came here. Deleting takes that one, with everything in it.",
+                "existía antes de que llegara aquí. Si borras, se borra esa, con todo lo que tiene.")) } }
+        label.field { (t("To delete, type the name:", "Para borrar, escribe el nombre:")) " " (p.name)
+            input name="name" autocomplete="off" autocapitalize="none" spellcheck="false" required[p.archived]; }
+    };
     page(
         l,
         Width::One,
-        t("Remove", "Eliminar"),
+        title,
         html! {
-            h1 { (t("Remove", "Eliminar")) " " (p.name) "?" }
-            p.lead { (t("Nothing works for them any more, what is known about them is deleted, and nobody can take the name. What they have inside the apps stays there: delete it in each app. This cannot be undone.",
-                "Ya nada les funciona, se borra lo que se sabe de esta persona y nadie puede usar el nombre. Lo que tenga dentro de las apps sigue ahí: bórralo en cada app. No se puede deshacer.")) }
-            (act(l, "/people/remove", &p.id, t("Remove for good", "Eliminar para siempre"), "btn main full"))
-            div.end-links { a href=(format!("/people/one?id={}", p.id)) { (t("Back", "Volver")) } }
+            h1 { (title) @if p.archived { ": " (p.name) } @else { " " (p.name) "?" } }
+            (bad(say))
+            @if !p.archived { p.lead { (t("Nothing works for them any more, what is known about them here is deleted, and nobody can take the name. This cannot be undone.",
+                "Ya nada les funciona, se borra lo que se sabe aquí de esta persona y nadie puede usar el nombre. No se puede deshacer.")) } }
+            form.removing method="post" action=(action) {
+                (hidden(l, "")) input type="hidden" name="id" value=(p.id);
+                @if p.archived {
+                    p.lead { (t("What they had in the apps is locked now. Deleted, it is gone for good.",
+                        "Lo que tenía en las apps está bloqueado. Si se borra, se pierde para siempre.")) }
+                    (typed)
+                } @else {
+                    fieldset { legend { (t("What they have in the apps", "Lo que tiene en las apps")) }
+                        label.pick { input type="radio" name="how" value="archive" checked;
+                            span { (t("Archive", "Archivar")) small { (t("Locked, and everything is kept. It can be undone in the app.",
+                                "Se bloquea y se conserva todo. Se puede deshacer en la app.")) } } }
+                        label.pick.delete { input type="radio" name="how" value="delete";
+                            span { (t("Delete", "Borrar")) small { (t("Gone for good.", "Se pierde para siempre.")) } } }
+                    }
+                    div.typed { (typed) }
+                }
+                p.about { @if p.apps.is_empty() { (t("No app of theirs does this by itself: do it in each one.", "Ninguna de sus apps lo hace sola: hazlo en cada una.")) }
+                    @else { (t("Done by itself in:", "Se hace solo en:")) " " (p.apps.join(", ")) ". "
+                        (t("In any other app, do it there.", "En cualquier otra, hazlo allí.")) } }
+                button.btn.main.bad.full { (if p.archived { t("Delete for good", "Borrar para siempre") } else { t("Remove", "Eliminar") }) }
+            }
+            div.end-links { a href=(if p.archived { "/people".into() } else { format!("/people/one?id={}", p.id) }) { (t("Back", "Volver")) } }
         },
     )
+}
+
+/// What an app's helper said of a removed person.
+pub enum End {
+    Waiting,
+    /// With something to know, or empty.
+    Done(String),
+    Failed(String),
+}
+
+pub struct Gone {
+    pub id: String,
+    pub name: String,
+    pub deleted: bool,
+    pub at: i64,
+    pub apps: Vec<(String, End)>,
+}
+
+fn removed(l: &Look, all: &[Gone]) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let line = |g: &Gone, end: &End| match end {
+        End::Waiting => html! { (t("waiting", "pendiente")) },
+        End::Done(note) => {
+            html! { @if !note.is_empty() { (t("done:", "hecho:")) " " (note) } @else if g.deleted { (t("deleted", "borrado")) } @else { (t("locked", "bloqueado")) } }
+        }
+        End::Failed(why) => html! { strong { (t("not done yet:", "aún no:")) } " " (why) },
+    };
+    html! { @if !all.is_empty() { details.removed {
+        summary { (t("Removed", "Eliminados")) " " (all.len()) }
+        ul.rows { @for g in all { li {
+            div.what { strong { (g.name) }
+                span { (if g.deleted { t("Deleted", "Borrado") } else { t("Archived", "Archivado") }) ", " (day(l, g.at)) "." }
+                ul.opens { @for (app, end) in &g.apps { li { (app) ": " (line(g, end)) } } } }
+            div.do { @if !g.deleted && !g.apps.is_empty() { a.link.bad href=(format!("/people/gone?id={}", g.id)) { (t("Delete in the apps", "Borrar en las apps")) } } }
+        } } }
+    } } }
 }
 
 pub fn iso(at: i64) -> String {
@@ -249,12 +448,10 @@ pub fn iso(at: i64) -> String {
 pub struct Inviting {
     pub name: String,
     pub email: String,
-    pub gives: Vec<String>,
     pub places: String,
     pub days: String,
     pub until: String,
     pub wait: bool,
-    pub one_ok: bool,
     pub known_as: String,
 }
 
@@ -276,7 +473,7 @@ pub fn invite(l: &Look, o: &Offer, f: &Inviting, say: Option<&str>) -> Markup {
                 @if mail { label.field { (t("Their email", "Su correo")) input name="email" type="email" maxlength="254" placeholder=(t("optional", "opcional")) value=(f.email);
                     small { (t("Porter sends the link, and the email is tied to their account. Empty: you send the link yourself, and they may add an email.",
                         "Porter envía el enlace y el correo queda unido a su cuenta. Vacío: envías tú el enlace, y pueden añadir un correo.")) } } }
-                (boxes(l, true, gives, &f.gives, f.one_ok, accounts))
+                (rows(l, true, gives, accounts))
                 div.two {
                     label.field { (t("For how many people", "Para cuántas personas")) input name="places" type="number" min="1" max="100" value=(if f.places.is_empty() { "1" } else { &f.places }); }
                     label.field { (t("The link works for", "El enlace sirve durante")) select name="days" {
@@ -377,7 +574,6 @@ pub fn log(l: &Look, lines: &[Line], f: &Filter) -> Markup {
 #[derive(Debug, Clone)]
 pub struct Join {
     pub by: String,
-    pub opens: Vec<String>,
     /// Sent there, so shown and fixed.
     pub email: Option<String>,
 }
@@ -394,7 +590,7 @@ pub fn join(l: &Look, code: &str, j: &Join, name: &str, typed: &str, say: Option
         t("You are invited", "Tienes una invitación"),
         html! {
             h1 { (t("You are invited", "Tienes una invitación")) }
-            p.lead { (t("By", "De")) " " (j.by) ": " strong { (j.opens.join(", ")) } }
+            p.lead { (t("By", "De")) " " (j.by) }
             (bad(say))
             form method="post" action="/join" { (hidden(l, "")) input type="hidden" name="code" value=(code);
                 label.field { (t("Pick a name", "Elige un nombre")) input name="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required value=(name);
@@ -496,7 +692,8 @@ pub fn recover(l: &Look, code: &str) -> Markup {
 }
 
 /// Opening a link changes nothing: mail scanners open them too. The button does.
-pub fn confirm(l: &Look, action: &str, code: &str) -> Markup {
+/// `who`: the account that would have this address from then on.
+pub fn confirm(l: &Look, action: &str, code: &str, who: &str, email: &str) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     let title = t("Is this your email?", "¿Es este tu correo?");
     page(
@@ -505,6 +702,8 @@ pub fn confirm(l: &Look, action: &str, code: &str) -> Markup {
         title,
         html! {
             h1 { (title) }
+            p.lead { strong { (email) } " " (t("was given by the account", "lo ha dado la cuenta")) " " strong { (who) } ". "
+                (t("If that is not yours, close this page: nothing changes.", "Si no es la tuya, cierra esta página: no cambia nada.")) }
             form method="post" action=(action) { (hidden(l, "")) input type="hidden" name="code" value=(code);
                 button.btn.main.full { (t("Yes, it is mine", "Sí, es mío")) } }
         },

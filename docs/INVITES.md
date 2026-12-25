@@ -10,8 +10,12 @@
 - An address already in use gives the visitor no hint.
 - A link for several people never carries an address.
 
-Each group in `gives` is a tick on the invite and on the person's page. Where the configuration asks for two factors, "A password is
-enough" eases that for the ticked groups of this person only, never for what they have from the configuration. `about` is a line under the name.
+The invite and the person's page have a row for each app in `gives`, with what can be given there. What somebody has already
+through another group is not offered: the row says what it comes with. If it had been ticked itself, that stays stored, and counts again
+when the other is taken away. `about` is a line under the name.
+
+Where the configuration asks for two factors, the row has "A password is enough". It eases what is ticked in that row, for this person only.
+It does not reach what comes with a tick, nor an app that another of their groups opens with two factors: the row says so then.
 
 With `porter jellyfin`, an invite can also name an account Jellyfin already has. Such an invite is for one person. The account is linked when
 the person has made theirs, not before: see JELLYFIN.md.

@@ -229,7 +229,10 @@ fn step(t: &Transaction, m: &mut Model, what: Do) {
         }
         Do::Remove(p) => {
             let there = m.people[p] != Some(State::Removed);
-            assert_eq!(people::remove(t, OWNER, WHO[p], now).is_ok(), there);
+            assert_eq!(
+                people::remove(t, OWNER, WHO[p], people::gone::How::Archive, now).is_ok(),
+                there
+            );
             m.people[p] = Some(State::Removed);
             m.end(|_, c| c.person == p);
             if there {

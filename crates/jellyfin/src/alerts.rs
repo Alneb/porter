@@ -29,6 +29,13 @@ impl Alerts {
         }
     }
 
+    /// Something only the owner can put right. The caller says it once.
+    pub fn trouble(&self, what: &str) {
+        if let Some(to) = &self.to {
+            to.send("Jellyfin needs you", what);
+        }
+    }
+
     /// A request or a sign-in was really refused (not only watched).
     pub fn refused(&self, whose: &Whose, d: &Device, ip: IpAddr, why: &str, now: i64) {
         if let Some((title, body)) = self.words(whose, d, ip, why, now)

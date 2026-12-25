@@ -68,7 +68,14 @@ async fn an_app_from_the_start() {
     let page = b.app("photos", "").await;
     let signin = b.see(&page).await.to;
     assert!(signin.starts_with("/signin?rd="), "{signin}");
-    let rd = value(&b.see(&signin).await.body, "rd");
+    let asked = b.see(&signin).await.body;
+    assert!(
+        asked.contains("to open <strong>photos</strong>"),
+        "the app, not our own address: {asked}"
+    );
+    let rd = value(&asked, "rd");
+    let own = b.see(&format!("/signin?rd={ORIGIN}/me")).await.body;
+    assert!(!own.contains("to open"), "{own}");
     let back = b.sign_in("ana", "right password", &rd).await.to;
     assert_eq!(back, format!("{ORIGIN}{page}"));
     // One account: nothing to choose.
@@ -356,4 +363,63 @@ async fn what_a_helper_may_ask() {
     }
     assert_eq!(ask(KEY, "password", try_it("ana", "right password")).await.1, false);
     assert_eq!(p.browser(AWAY).sign_in("ana", "right password", "").await.status, 429);
+    // But not for whom the helper saw there before; and that has an end too.
+    let known = |password: &str| json!({"name": "ana", "password": password, "ip": AWAY, "known": true});
+    assert_eq!(ask(KEY, "password", known("right password")).await.1, true);
+    for _ in 0..30 {
+        ask(KEY, "password", known("guess")).await;
+    }
+    assert_eq!(ask(KEY, "password", known("right password")).await.1, false);
+}
+
+/// What the owner chose on the invite holds for an app's own sign-in too. Whoever needs a second factor and has
+/// none sets one up on the way.
+#[tokio::test]
+async fn an_invite_with_only_a_password() {
+    let p = with_apps().await;
+    let mut o = owner(&p).await;
+    let page = "/people/invite";
+    // For eva a password is enough for one app and not for the other.
+    for (name, easy) in [("leo", false), ("eva", true)] {
+        let mut form = vec![
+            ("name", name),
+            ("gives:films", "1"),
+            ("gives:series", "1"),
+            ("days", "7"),
+        ];
+        form.extend(easy.then_some(("one:films", "1")));
+        // Something wrong elsewhere: the page comes back with the choice.
+        let wrong: Vec<_> = form.iter().copied().chain([("until", "soon")]).collect();
+        let again = o.send(page, page, &wrong).await.body;
+        assert_eq!(again.contains("name=\"one:films\" value=\"1\" checked"), easy);
+        assert!(again.contains("name=\"one:series\" value=\"1\">"));
+        let link = link_in(&o.send(page, page, &form).await.body, "join");
+        let said = o.see("/people").await.body;
+        assert_eq!(said.contains("Only a password for: Jellyfin: films."), easy);
+        let (code, pw) = (link.split('=').nth(1).unwrap().to_string(), "a long password");
+        let form = [("code", &code[..]), ("name", name), ("password", pw), ("again", pw)];
+        let mut b = p.browser(AWAY);
+        b.send(&link, "/join", &form).await;
+        b.sign_in(name, pw, "").await;
+        let ask = b.app("music", "").await;
+        let got = b.see(&ask).await;
+        if easy {
+            let (status, got) = p.redeem("music", &got.to).await;
+            assert_eq!((status.as_u16(), &p.whose(&got).await[..]), (200, "eva"));
+            let ask = b.app("tales", "").await;
+            let got = b.see(&ask).await;
+            assert!(got.to.is_empty() && got.body.contains("Set up codes now"), "{}", got.to);
+            continue;
+        }
+        assert!(got.to.is_empty() && got.body.contains("Set up codes now"), "{}", got.to);
+        let codes = format!("/codes?rd={}", encode(&format!("{ORIGIN}{ask}")));
+        assert!(got.body.contains(&codes));
+        let sealed = value(&b.see(&codes).await.body, "prompt");
+        let typed = p.new_code(&sealed, "leo").await;
+        let rd = format!("{ORIGIN}{ask}");
+        let form = [("prompt", &sealed[..]), ("code", &typed), ("rd", &rd)];
+        assert_eq!(b.send(&codes, "/codes", &form).await.to, rd, "back to the app");
+        let to = b.see(&ask).await.to;
+        assert_eq!(p.redeem("music", &to).await.0, 200);
+    }
 }

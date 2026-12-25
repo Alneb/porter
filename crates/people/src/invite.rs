@@ -13,8 +13,8 @@ pub struct New<'a> {
     pub label: &'a str,
     pub email: Option<&'a str>,
     pub groups: &'a [String],
-    /// One factor is enough for all of them.
-    pub one_ok: bool,
+    /// Of these, those where one factor is enough.
+    pub eased: &'a [String],
     /// The account they have in a helper's app already: for one person only.
     pub known_as: Option<&'a str>,
     pub places: u32,
@@ -30,7 +30,7 @@ pub struct Invite {
     pub label: String,
     pub email: Option<String>,
     pub groups: Vec<String>,
-    pub one_ok: bool,
+    pub eased: Vec<String>,
     pub known_as: Option<String>,
     pub places: u32,
     pub ask: bool,
@@ -58,7 +58,7 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
     let until = new.person_until.map_or(new.until, |p| p.min(new.until));
     let id = store::new_id()?;
     t.execute(
-        "INSERT INTO invites (id, label, email, groups, places, ask, person_until, by, created, until, one_ok, known_as)
+        "INSERT INTO invites (id, label, email, groups, places, ask, person_until, by, created, until, eased, known_as)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         params![
             id,
@@ -71,7 +71,7 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
             by.id,
             now,
             until,
-            new.one_ok,
+            new.eased.join("\n"),
             new.known_as
         ],
     )?;
@@ -80,20 +80,21 @@ pub fn make(t: &Transaction, by: By, new: &New, may: &[String], now: i64) -> Res
 }
 
 fn get(t: &Transaction, id: &str, now: i64) -> Result<Option<Invite>> {
-    let q = "SELECT label, email, groups, places, ask, person_until, by, until, one_ok, known_as FROM invites
+    let q = "SELECT label, email, groups, places, ask, person_until, by, until, eased, known_as FROM invites
              WHERE id = ?1 AND places > 0 AND until > ?2";
+    let lines = |s: String| s.lines().map(String::from).collect();
     let found = t.query_row(q, params![id, now], |r| {
         Ok(Invite {
             id: id.into(),
             label: r.get(0)?,
             email: r.get(1)?,
-            groups: r.get::<_, String>(2)?.lines().map(String::from).collect(),
+            groups: lines(r.get(2)?),
             places: r.get(3)?,
             ask: r.get(4)?,
             person_until: r.get(5)?,
             by: r.get(6)?,
             until: r.get(7)?,
-            one_ok: r.get(8)?,
+            eased: lines(r.get(8)?),
             known_as: r.get(9)?,
         })
     });
@@ -113,6 +114,16 @@ pub fn open(t: &Transaction, now: i64) -> Result<Vec<Invite>> {
     let ids: Vec<String> = q.query_map([now], |r| r.get(0))?.collect::<Result<_, _>>()?;
     let found = ids.iter().map(|id| get(t, id, now));
     Ok(found.collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
+}
+
+/// Accounts from before that are meant for somebody else than `id`, or for whoever opens an invite.
+pub fn chosen(t: &Transaction, id: &str, now: i64) -> Result<Vec<String>> {
+    let mut q = t.prepare(
+        "SELECT known_as FROM people WHERE known_as IS NOT NULL AND id <> ?1 AND state <> 'removed'
+         UNION SELECT known_as FROM invites WHERE known_as IS NOT NULL AND places > 0 AND until > ?2",
+    )?;
+    let all = q.query_map(params![id, now], |r| r.get(0))?;
+    Ok(all.collect::<Result<_, _>>()?)
 }
 
 pub fn close(t: &Transaction, by: By, id: &str, now: i64) -> Result<()> {
@@ -200,7 +211,7 @@ pub fn accept(t: &Transaction, code: &str, form: Form, place: &str, now: i64) ->
     }
     for g in &i.groups {
         let q = "INSERT INTO groups (person, name, one_ok) VALUES (?1, ?2, ?3)";
-        t.execute(q, params![id, g, i.one_ok])?;
+        t.execute(q, params![id, g, i.eased.contains(g)])?;
     }
     let waits = if i.ask { " and waits for your yes" } else { "" };
     let what = format!("made an account with the invite {}{waits}", i.id);

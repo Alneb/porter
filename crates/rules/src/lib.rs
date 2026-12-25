@@ -242,6 +242,12 @@ impl Rules {
         all.any(|u| u.eq_ignore_ascii_case(name))
     }
 
+    /// Whether a rule for this group asks for both factors.
+    pub fn both(&self, group: &str) -> bool {
+        let mut all = self.rules.iter();
+        all.any(|r| r.policy == Policy::TwoFactor && r.is_for(group))
+    }
+
     /// What to do with a request by somebody who has proved this much.
     pub fn answer(&self, a: &Ask, proof: Proof) -> Answer {
         let (policy, names_somebody) = self.policy(a);
@@ -261,6 +267,11 @@ impl Rules {
 }
 
 impl Rule {
+    fn is_for(&self, group: &str) -> bool {
+        let mut all = self.subjects.iter().flatten();
+        all.any(|s| matches!(s, Subject::Group(g) if g.eq_ignore_ascii_case(group)))
+    }
+
     fn matches(&self, a: &Ask) -> bool {
         (self.domains.is_empty() || self.domains.iter().any(|d| d.matches(a.host)))
             && (self.resources.is_empty() || self.resources.iter().any(|r| r.is_match(a.path_query)))

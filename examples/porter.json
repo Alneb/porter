@@ -13,9 +13,10 @@
   ],
   "kept_names": ["admin", "administrator", "root"],
   "gives": [
-    { "group": "films", "name": "Jellyfin: films" },
+    { "group": "films", "app": "Jellyfin", "name": "films" },
     { "group": "photos", "name": "Photos" }
   ],
+  "includes": { "user": ["films", "photos"] },
   "people_at_home_only": true,
   "switching": { "always_key": ["admin"] },
   "sessions": { "whole": 1209600, "idle": 259200, "short": 43200 },

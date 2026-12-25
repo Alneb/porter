@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The configuration file, written by the server's configuration. What it does not know, it refuses.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use serde::Deserialize;
+use store::groups::Includes;
 use url::{Host, Url};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,6 +38,9 @@ pub struct Config {
     /// What the pages may give to people: nothing else, whatever a form says.
     #[serde(default)]
     pub gives: Vec<Give>,
+    /// Whoever is in the group is in these too, and in what they include.
+    #[serde(default)]
+    pub includes: BTreeMap<String, Vec<String>>,
     /// People and invites are shown at home only.
     #[serde(default = "yes")]
     pub people_at_home_only: bool,
@@ -43,6 +48,9 @@ pub struct Config {
     pub openid: Option<Openid>,
     /// Where porter's helpers ask. Never reachable through nginx.
     pub inside: Option<Inside>,
+    /// Programs that lock or delete in their apps what removed people had there. They ask at `inside.listen`.
+    #[serde(default)]
+    pub helpers: Vec<Helper>,
     /// Where notices for the owner go: an apprise address, `http://` on an internal network.
     pub notify_url: Option<String>,
     /// None: every link is shown to the owner instead.
@@ -61,6 +69,15 @@ pub struct Inside {
     pub key_file: PathBuf,
     /// The people they may ask about.
     pub groups: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Helper {
+    /// Its own, 32 characters or more.
+    pub key_file: PathBuf,
+    /// What it answers for, as the pages call them.
+    pub apps: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,8 +119,13 @@ fn yes() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct Give {
     pub group: String,
-    /// "Jellyfin: films".
+    /// "Jellyfin: films"; with `app` only what sets it apart from the others there: "films".
     pub name: String,
+    /// What it is for. Those with the same one are shown together.
+    pub app: Option<String>,
+    /// "A password is enough" is ticked beforehand when the owner gives it.
+    #[serde(default)]
+    pub password_enough: bool,
     /// A line under it, such as that everybody shares one account there.
     #[serde(default)]
     pub about: String,
@@ -167,7 +189,7 @@ impl Config {
         Ok(c)
     }
 
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let u = Url::parse(&self.origin).context("origin")?;
         let host = u.host_str().unwrap_or_default();
         if u.scheme() != "https" || u.origin().ascii_serialization() != self.origin {
@@ -179,12 +201,37 @@ impl Config {
         if self.proxies.is_empty() || self.owner_group.is_empty() {
             bail!("proxies and owner_group must not be empty");
         }
-        if self
-            .gives
-            .iter()
-            .any(|g| g.group == self.owner_group || g.group.contains('\n'))
-        {
-            bail!("the pages may not give the owner's group");
+        if self.inside.is_none() && !self.helpers.is_empty() {
+            bail!("helpers: they ask at `inside.listen`, which is missing");
+        }
+        let mut apps = BTreeSet::new();
+        for h in &self.helpers {
+            if h.apps.is_empty() {
+                bail!("helpers: one has no apps");
+            }
+            for a in &h.apps {
+                if a.trim().is_empty() || a.contains(char::is_control) || !apps.insert(a) {
+                    bail!("helpers: {a:?} is empty or there twice");
+                }
+            }
+        }
+        let groups = self.groups()?;
+        for g in &self.gives {
+            if g.group == self.owner_group || g.group.contains('\n') {
+                bail!("the pages may not give the owner's group");
+            }
+            if g.password_enough && groups.of(&g.group).next().is_some() {
+                bail!(
+                    "gives: {:?} includes others, so `password_enough` cannot be its default",
+                    g.group
+                );
+            }
+            if groups.includes(&g.group, &self.owner_group) {
+                bail!(
+                    "gives: {:?} includes the owner's group, which the pages may not give",
+                    g.group
+                );
+            }
         }
         if self.home.iter().chain(&self.proxies).any(|n| n.prefix_len() == 0) {
             bail!("a network that holds every address");
@@ -193,6 +240,18 @@ impl Config {
             bail!("switching.remember is in seconds, 30 days at most");
         }
         Ok(())
+    }
+
+    /// What each group includes, and what the pages may give.
+    /// The groups that the pages give for this app.
+    pub fn opened_by(&self, app: &str) -> impl Iterator<Item = &String> {
+        let its = move |g: &&Give| g.app.as_deref().unwrap_or(&g.name) == app;
+        self.gives.iter().filter(its).map(|g| &g.group)
+    }
+
+    pub fn groups(&self) -> Result<Includes> {
+        let gives = self.gives.iter().map(|g| (g.group.clone(), g.app.clone()));
+        Includes::new(&self.includes, gives.collect())
     }
 
     /// The people it lists, with the hashes read from their files.
@@ -297,6 +356,11 @@ pub mod tests {
         assert!(c.gives.len() == 2 && c.openid.is_some() && c.inside.is_some() && c.mail.is_some());
     }
 
+    fn wrong_with(includes: BTreeMap<String, Vec<String>>) -> bool {
+        let c = Config { includes, ..example() };
+        c.check().is_err()
+    }
+
     #[test]
     fn it_refuses_what_makes_no_sense() {
         let wrong = |f: fn(&mut Config)| {
@@ -311,6 +375,33 @@ pub mod tests {
         assert!(wrong(|c| c.home = vec!["0.0.0.0/0".parse().unwrap()]));
         assert_eq!(example().switching.always_key, ["admin"]);
         assert_eq!(example().switching.remember, 0);
+        let includes = |all| wrong_with(serde_json::from_value(all).unwrap());
+        let helpers = |c: &mut Config, apps: &[&str]| {
+            let one = |a: &&str| json!({"key_file": "k", "apps": [a]});
+            c.helpers = serde_json::from_value(apps.iter().map(one).collect()).unwrap();
+        };
+        let mut c = example();
+        helpers(&mut c, &["Music"]);
+        assert!(c.check().is_err(), "nowhere to ask");
+        c.inside = serde_json::from_value(json!({"listen": "127.0.0.1:1", "key_file": "k", "groups": []})).unwrap();
+        c.check().unwrap();
+        helpers(&mut c, &["Music", "Music"]);
+        assert!(c.check().is_err());
+        let easy = |c: &mut Config| {
+            c.gives =
+                serde_json::from_value(json!([{"group": "films", "name": "x", "password_enough": true}])).unwrap();
+        };
+        let mut c = example();
+        easy(&mut c);
+        c.check().unwrap();
+        c.includes = serde_json::from_value(json!({"films": ["series"]})).unwrap();
+        assert!(c.check().is_err(), "it would seem to reach the series");
+        assert!(includes(json!({"a": ["b"], "b": ["a"]})), "a loop");
+        assert!(
+            includes(json!({"films": ["boss"], "boss": ["admin"]})),
+            "the owner's, two levels down"
+        );
+        assert!(!includes(json!({"user": ["films"], "boss": ["admin"]})));
         assert!(wrong(|c| c.switching.remember = -1));
         assert!(wrong(|c| c.switching.remember = 31 * store::DAY));
         assert!(serde_json::from_value::<Switching>(json!({"alwayskey": []})).is_err());

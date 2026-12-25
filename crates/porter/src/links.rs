@@ -18,16 +18,17 @@ use store::{DAY, Kind, OptionalExtension, Transaction, note};
 use web::people as pages;
 use web::sign::{self, Sorry, sorry};
 
-use crate::act::new_link;
+use crate::act::{address, new_link};
 use crate::answer::{Answered, to};
 use crate::app::{Shared, now};
 use crate::enter::refused;
 use crate::letters::Event;
-use crate::owner::opens;
 use crate::visitor::{Asked, Sent, Visit};
 
 fn gone(v: &Visit) -> Response {
-    refused(&v.place(), "a link that does not work");
+    if v.counts {
+        refused(&v.place(), "a link that does not work");
+    }
     let t = |en, es| v.look.lang.t(en, es);
     let text = t(
         "It was used, closed, or is too old. Ask for a new one.",
@@ -40,17 +41,13 @@ fn gone(v: &Visit) -> Response {
 }
 
 async fn invited(v: &Visit, code: &str) -> Result<Option<pages::Join>> {
-    let (app, code, now) = (v.app.clone(), code.to_string(), v.now);
+    let (code, now) = (code.to_string(), v.now);
     let work = move |t: &Transaction| {
         let Some(i) = invite::look(t, &code, now)? else {
             return Ok(None);
         };
         let by = people::get(t, &i.by)?.map(|p| p.name).unwrap_or_default();
-        Ok(Some(pages::Join {
-            by,
-            opens: opens(&app, &i.groups),
-            email: i.email,
-        }))
+        Ok(Some(pages::Join { by, email: i.email }))
     };
     v.app.store.change(work).await
 }
@@ -150,7 +147,7 @@ pub async fn join(v: Visit, Form(f): Form<Sent>) -> Answered {
         );
         return v.ok(sign::message(&v.look, title, text));
     }
-    Ok(to("/signin"))
+    v.ok(sign::joined(&v.look, &f.name))
 }
 
 pub async fn forgot_page(v: Visit) -> Answered {
@@ -167,11 +164,12 @@ pub async fn forgot(v: Visit, Form(f): Form<Sent>) -> Answered {
         let mut act = v.act();
         let work = move |t: &Transaction| {
             act.who = String::new();
-            // One mail in five minutes, or a stranger could fill the mailbox and undo the link before.
-            let lately = |id: &str| link::pending(t, Purpose::NewPassword, id, act.now + DAY - 300);
-            match people::for_reset(t, &f.name)? {
-                Some((id, to)) if !lately(&id)? => {
-                    act.mail_link(t, Purpose::NewPassword, &id, "", &to)?;
+            let whose = people::for_reset(t, &f.name)?;
+            let code = whose.as_ref().map(|(id, _)| link::ask(t, id, act.now)).transpose()?;
+            match (whose, code.flatten()) {
+                (Some((id, to)), Some(code)) => {
+                    let link = address(&act.app, Purpose::NewPassword, code.expose());
+                    act.mail_address(t, Purpose::NewPassword, &link, &to)?;
                     act.who = id;
                     act.note(t, Kind::Ways, "asked for a new password")
                 }
@@ -269,10 +267,17 @@ fn confirm_at(p: Purpose) -> &'static str {
 
 async fn confirm_ask(v: Visit, Query(q): Query<Asked>, p: Purpose) -> Answered {
     let v = v.at(format!("{}?code={}", confirm_at(p), web::encode(&q.code)));
-    if !works(&v, p, &q.code).await? {
-        return Ok(gone(&v));
+    let (code, now) = (q.code.clone(), v.now);
+    let found = v.app.store.change(move |t| {
+        let Some(l) = link::look(t, p, &code, now)? else {
+            return Ok(None);
+        };
+        Ok(people::get(t, &l.about)?.map(|p| (p.name, l.data)))
+    });
+    match found.await? {
+        Some((who, email)) => v.ok(pages::confirm(&v.look, confirm_at(p), &q.code, &who, &email)),
+        None => Ok(gone(&v)),
     }
-    v.ok(pages::confirm(&v.look, confirm_at(p), &q.code))
 }
 
 async fn confirmed(v: Visit, Form(f): Form<Sent>, p: Purpose) -> Answered {
@@ -312,7 +317,7 @@ pub async fn lost(v: Visit, Form(f): Form<Sent>) -> Answered {
     let Some(s) = v.session.as_ref().filter(|_| v.good(&f)) else {
         return Ok(to("/lost"));
     };
-    let owner = s.groups.contains(&a.cfg.owner_group);
+    let owner = s.groups.owns(&a.cfg.owner_group);
     if slowly(&v).await? && a.cfg.mail.is_some() && !owner {
         let act = v.act();
         let work = move |t: &Transaction| {

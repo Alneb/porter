@@ -23,8 +23,8 @@ use axum::routing::{get, post};
 use tokio::time::timeout;
 
 use crate::alerts::Alerts;
-use crate::brake::Brake;
-use crate::codes::Codes;
+use crate::brake::{Full, Guesses};
+use crate::codes::{Codes, Tried};
 use crate::config::{Browser, Config, Password};
 use crate::creds::{self, Device};
 use crate::csrf::Csrf;
@@ -52,8 +52,7 @@ pub struct App {
     pub csrf: Csrf,
     pub state: State,
     pub codes: Codes,
-    /// Wrong passwords, per home.
-    pub brake: Brake<IpAddr>,
+    pub guesses: Guesses,
     pub front: Front,
     pub alerts: Alerts,
     pub strangers: Strangers,
@@ -495,7 +494,36 @@ async fn still_theirs(app: &App, u: &User, made: i64) -> anyhow::Result<bool> {
     Ok(matches!(entry, Entry::Welcome(_)) && made > people.out_at(&name))
 }
 
+/// Where a sign-in comes from, as a browser says it. Apps that are no web page say nothing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    /// Ours, or no page at all.
+    Ours,
+    /// Of another site: any page its visitor looks at can send this, to get their address banned.
+    Foreign,
+    /// Without an address: an app on a television, or a page that hides where it is from.
+    Hidden,
+}
+
+fn page_of(h: &HeaderMap, origin: &str) -> Page {
+    let get = |n: &str| h.get(n).map(|v| v.to_str().unwrap_or("?"));
+    let same = get("sec-fetch-site").is_none_or(|s| s == "same-origin" || s == "none");
+    match get("origin") {
+        Some(o) if o == origin.trim_end_matches('/') && same => Page::Ours,
+        None if same => Page::Ours,
+        Some(o) if o == "null" || o.starts_with("file:") => Page::Hidden,
+        _ => Page::Foreign,
+    }
+}
+
 async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> Response {
+    let page = page_of(headers, &app.cfg.public_origin);
+    if page == Page::Foreign {
+        // Nothing is tried and nothing counts.
+        return (StatusCode::FORBIDDEN, "Not from another site.").into_response();
+    }
+    // The line a ban by address counts: never for what a page its visitor only looks at may have sent.
+    let counts = page == Page::Ours;
     let (Some(name), Some(pw)) = (field(body, "username"), field(body, "pw")) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -508,17 +536,31 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
             app.alerts.refused(&whose, &d, ip, why, now);
         }
     };
-    if !app.brake.take(net::home(ip), now) {
-        tracing::warn!(target: "gate", %ip, "sign-in refused: too many wrong tries");
+    // Their name in Jellyfin, which is what `state` goes by.
+    let theirs = app.people.as_ref().and_then(|p| p.account_of(&name));
+    let before = app.state.known(theirs.as_deref().unwrap_or(&name), &d.id, ip, now);
+    let before = before.as_ref();
+    let full = |what: Full| {
+        // An account that strangers used up is no fault of this address: it may be the owner's.
+        if counts && what == Full::Place {
+            tracing::warn!(target: "gate", %ip, "sign-in refused: too many wrong tries");
+        }
         tell("too many wrong passwords, wait 15 minutes");
-        return (StatusCode::TOO_MANY_REQUESTS, "Too many tries. Wait 15 minutes.").into_response();
+        (StatusCode::TOO_MANY_REQUESTS, "Too many tries. Wait 15 minutes.").into_response()
+    };
+    if let Err(what) = app.guesses.place(ip, &name, before, now) {
+        return full(what);
     }
     let account = app.cfg.by_jellyfin(&name);
     let refused = |why: &str| {
         // The address first: the rest is the client's own text (a ban rule reads this line).
         // What nobody is called may be a password in the wrong field.
         let user = account.map_or("?", |a| &a.jellyfin);
-        tracing::warn!(target: "gate", %ip, user, client = d.client, "sign-in refused: {why}");
+        if counts {
+            tracing::warn!(target: "gate", %ip, user, client = d.client, "sign-in refused: {why}");
+        } else {
+            tracing::info!(target: "gate", %ip, user, client = d.client, "from a page that does not say whose: {why}");
+        }
         wrong()
     };
     // By a rule, not by a typing mistake: the owner hears of it.
@@ -526,7 +568,9 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
         tell(why);
         refused(why)
     };
-    if let Some(code) = app.codes.redeem(&name, &pw, now) {
+    let tried = app.codes.redeem(&name, &pw, now);
+    let guessed = matches!(tried, Tried::Wrong);
+    if let Tried::Right(code) = tried {
         let l = match app.jellyfin.user_named(&name).await {
             Ok(Some(u)) if u.policy.is_disabled => return by_rule("disabled in Jellyfin"),
             Ok(Some(u)) => match still_theirs(app, &u, code.made).await {
@@ -540,15 +584,32 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
         if l.is_err() {
             app.codes.put_back(&name, code);
         }
-        app.brake.give_back(&net::home(ip));
+        app.guesses.place_back(ip, &name, before);
         return match l {
             Ok(l) => signed_in(app, &l, &d, "one-time code", ip, headers),
             Err(e) => broken("signing in with a code", &e),
         };
     }
+    // After the codes: they are too long to guess, and let the owner in while strangers try the account.
+    if let Err(what) = app.guesses.account(&name, before, now) {
+        if !guessed {
+            app.guesses.place_back(ip, &name, before);
+        }
+        return full(what);
+    }
+    let not_tried = || {
+        if guessed {
+            app.guesses.account_back(&name, before);
+        } else {
+            app.guesses.give_back(ip, &name, before);
+        }
+    };
     // One of porter's people. A listed account keeps its own rules below.
     if let (Some(people), None) = (&app.people, account) {
-        let l = match people.sign_in(&app.jellyfin, &app.state, &name, &pw, ip).await {
+        let l = match people
+            .sign_in(&app.jellyfin, &app.state, &name, &pw, ip, before.is_some())
+            .await
+        {
             Ok(Entry::Unknown) => None,
             Ok(Entry::Refused(why)) => return refused(why),
             // Listed under the name Jellyfin has for them: then their own rule counts, below.
@@ -559,10 +620,15 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
             Err(e) => Some(Err(e)),
         };
         if let Some(l) = l {
-            app.brake.give_back(&net::home(ip));
             return match l {
-                Ok(l) => signed_in(app, &l, &d, "porter's password", ip, headers),
-                Err(e) => broken("signing in with porter's password", &e),
+                Ok(l) => {
+                    app.guesses.give_back(ip, &name, before);
+                    signed_in(app, &l, &d, "porter's password", ip, headers)
+                }
+                Err(e) => {
+                    not_tried();
+                    broken("signing in with porter's password", &e)
+                }
             };
         }
     }
@@ -580,7 +646,7 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
         Ok(Some(l)) => l,
         Ok(None) => return refused("wrong password"),
         Err(e) => {
-            app.brake.give_back(&net::home(ip));
+            not_tried();
             return broken("signing in", &e);
         }
     };
@@ -602,7 +668,7 @@ async fn login(app: &Arc<App>, ip: IpAddr, headers: &HeaderMap, body: &[u8]) -> 
     if !allowed || unlisted_admin {
         tracing::info!(target: "gate", %ip, user = l.user.name, "would refuse this password sign-in");
     }
-    app.brake.give_back(&net::home(ip));
+    app.guesses.give_back(ip, &name, before);
     signed_in(app, &l, &d, "password", ip, headers)
 }
 

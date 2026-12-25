@@ -2,6 +2,8 @@
 //! Browsers against the whole program.
 
 mod apps;
+mod gone;
+mod groups;
 mod more;
 mod pages;
 mod sign_in;
@@ -16,7 +18,7 @@ use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
 use signin::link::Purpose;
 use signin::password::Passwords;
-use store::{Seal, Store, params};
+use store::{Store, params};
 use tower::ServiceExt;
 use web::encode;
 use zeroize::Zeroizing;
@@ -59,15 +61,17 @@ async fn porter_with(cfg: crate::config::Config) -> Porter {
         .await
         .unwrap()
         .unwrap();
-    let app = App::with(cfg, Store::memory().unwrap(), Seal::new(&[1; 32]).unwrap(), passwords).unwrap();
+    let app = App::with(cfg, Store::memory().unwrap(), &[1; 32], passwords).unwrap();
+    let groups = app.groups.clone();
     app.store
         .change(move |t| {
+            groups.save(t)?;
             for (id, name, group) in [("a1", "ana", "user"), ("b2", "bob", "other"), ("c3", "admin", "admin")] {
                 t.execute(
                     "INSERT INTO people (id, name, email, password, state, created) VALUES (?1, ?2, ?2 || '@example.net', ?3, 'active', 0)",
                     params![id, name, hash],
                 )?;
-                t.execute("INSERT INTO groups (person, name) VALUES (?1, ?2)", params![id, group])?;
+                t.execute("INSERT INTO groups (person, name, listed) VALUES (?1, ?2, 1)", params![id, group])?;
             }
             Ok(())
         })
@@ -188,6 +192,34 @@ fn value(body: &str, name: &str) -> String {
 const PHOTOS: &str = "https://photos.example.org/album?x=1";
 const ROUTER: &str = "https://router.example.org/";
 
+thread_local! {
+    static LOG: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Keeps what each thread writes to the log: a test has one of its own.
+struct Pen;
+
+impl std::io::Write for Pen {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        LOG.with_borrow_mut(|l| l.extend(b));
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// What this test wrote since it asked last.
+fn log() -> String {
+    static ON: std::sync::Once = std::sync::Once::new();
+    ON.call_once(|| {
+        let to = tracing_subscriber::fmt().with_ansi(false).with_writer(|| Pen);
+        tracing::subscriber::set_global_default(to.finish()).unwrap();
+    });
+    String::from_utf8(LOG.take()).unwrap()
+}
+
 /// The owner at home with two factors, without going through a key.
 async fn owner(p: &Porter) -> Browser<'_> {
     let mut b = p.browser(HOME);
@@ -204,6 +236,20 @@ fn link_in(body: &str, page: &str) -> String {
 }
 
 impl Porter {
+    /// The code an app would show for the secret on `who`'s /codes page.
+    async fn new_code(&self, sealed: &str, who: &'static str) -> String {
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sealed).unwrap();
+        let app = self.app.clone();
+        let work = move |t: &store::Transaction| {
+            let q = "SELECT s.id FROM sessions s JOIN people p ON p.id = s.person WHERE p.name = ?1";
+            let id: String = t.query_row(q, [who], |r| r.get(0))?;
+            let secret = app.seal.open(&raw, &format!("codes:new:{id}"))?;
+            Ok(signin::code::now_for_tests(&secret, crate::app::now()))
+        };
+        self.app.store.change(work).await.unwrap()
+    }
+
     async fn letters(&self) -> Vec<crate::mail::Sealed> {
         let app = self.app.clone();
         self.app
@@ -227,7 +273,7 @@ async fn with_apps() -> Porter {
             "scopes": ["openid", "profile", "offline_access"], "opens": [{"group": group, "both": both}, {"group": "admin", "both": true}]})
     };
     let key = concat!(env!("CARGO_MANIFEST_DIR"), "/../oidc/tests/only-for-tests.pem");
-    let c = serde_json::json!({"key_file": key, "clients": [one("photos", "user", false), one("books", "user", true)]});
+    let c = serde_json::json!({"key_file": key, "clients": [one("photos", "user", false), one("books", "user", true), one("music", "films", true), one("tales", "series", true)]});
     cfg.openid = Some(serde_json::from_value(c).unwrap());
     porter_with(cfg).await
 }

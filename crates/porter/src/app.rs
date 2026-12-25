@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! What `porter serve` holds while it runs, and its addresses.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
 use axum::http::StatusCode;
@@ -15,7 +16,8 @@ use rules::{Answer, Ask, Proof, Rules};
 use signin::key::Keys;
 use signin::password::Passwords;
 use signin::session::Session;
-use store::{Seal, Store};
+use store::groups::Includes;
+use store::{Seal, Store, Transaction};
 use url::Url;
 use web::encode;
 use zeroize::Zeroizing;
@@ -39,8 +41,12 @@ pub struct App {
     pub tokens: Tokens,
     pub openid: Option<openid::Apps>,
     pub notify: Option<Notifier>,
+    /// Who includes whom, as the database has it too (`follow`).
+    pub groups: Includes,
     /// What the helper said last.
     pub accounts: std::sync::Mutex<inside::Accounts>,
+    /// The key and the apps of each of `helpers`.
+    pub helpers: Vec<(String, Vec<String>)>,
 }
 
 pub type Shared = Arc<App>;
@@ -60,37 +66,100 @@ impl App {
         let key = std::fs::read_to_string(&cfg.seal_key_file);
         let key = Zeroizing::new(key.context("reading the sealing key")?);
         let key = Zeroizing::new(hex::decode(key.trim()).context("the sealing key is hex")?);
-        let seal = Seal::new(&key)?;
-        Self::with(cfg, store, seal, Passwords::new(2, 16)?)
+        Self::with(cfg, store, &key, Passwords::new(2, 16)?)
     }
 
-    pub fn with(cfg: Config, store: Store, seal: Seal, passwords: Passwords) -> Result<Shared> {
+    /// `key`: the sealing key.
+    pub fn with(cfg: Config, store: Store, key: &[u8], passwords: Passwords) -> Result<Shared> {
         let host = Url::parse(&cfg.origin)?;
         let host = host.host_str().context("origin")?.to_string();
         let pass_key = cfg.inside.as_ref().map(|i| ::inside::key(&i.key_file)).transpose()?;
+        let helpers = cfg.helpers.iter();
+        let helpers = helpers.map(|h| Ok((::inside::key(&h.key_file)?, h.apps.clone())));
+        let helpers = helpers.collect::<Result<Vec<_>>>()?;
+        let mut keys: Vec<_> = helpers.iter().map(|h| &h.0).chain(&pass_key).collect();
+        let all = keys.len();
+        keys.sort();
+        keys.dedup();
+        ensure!(keys.len() == all, "each helper needs a key of its own");
         Ok(Arc::new(App {
+            helpers,
             pass_key,
             rules: Rules::parse(&cfg.rules).context("rules")?,
             // As Authelia: keys are made for the address people sign in at.
             keys: Keys::new(&host, &cfg.origin)?,
-            tokens: Tokens::new()?,
+            tokens: Tokens::new(key)?,
             openid: cfg.openid.as_ref().map(openid::Apps::new).transpose()?,
             notify: cfg.notify_url.as_deref().map(Notifier::new).transpose()?,
             accounts: std::sync::Mutex::default(),
+            groups: cfg.groups()?,
             cfg,
             store,
-            seal,
+            seal: Seal::new(key)?,
             passwords,
         }))
+    }
+
+    /// The app of the helper with the first key, once it has said its name. Not one that another helper answers for.
+    pub fn its_app(&self) -> Option<String> {
+        let said = self.accounts.lock().ok()?.app.clone();
+        let taken = self.helpers.iter().any(|h| h.1.contains(&said));
+        (!said.is_empty() && !taken).then_some(said)
+    }
+
+    /// Apps where a removed person's account is locked or deleted without the owner doing it.
+    pub fn followers(&self) -> Vec<String> {
+        let all = self.helpers.iter().flat_map(|h| h.1.clone());
+        all.chain(self.its_app()).collect()
+    }
+
+    /// Of these, the ones somebody could open at some time, by all the groups they ever had. The helper may go by the
+    /// name, and in another app that can be somebody else.
+    pub fn followers_of(&self, held: &BTreeSet<String>) -> Vec<String> {
+        let gate = self.its_app();
+        // The gate knows whoever is in one of its groups, whatever the pages call the app.
+        let its = self.cfg.inside.iter().flat_map(|i| &i.groups).any(|g| held.contains(g));
+        let mut all = self.followers();
+        all.retain(|app| self.cfg.opened_by(app).any(|g| held.contains(g)) || its && gate.as_ref() == Some(app));
+        all
     }
 
     /// The people in the configuration, before anybody is let in.
     pub async fn follow(&self) -> Result<()> {
         let all = self.cfg.listed()?;
-        let gives: Vec<String> = self.cfg.gives.iter().map(|g| g.group.clone()).collect();
-        self.store
-            .change(move |t| people::listed::follow(t, &all, &gives, now()))
-            .await
+        let groups = self.groups.clone();
+        let work = move |t: &Transaction| {
+            groups.save(t)?;
+            people::listed::follow(t, &all, now())?;
+            store::groups::hold(t)?;
+            // Ticked in the pages once, and gone or renamed in the configuration since.
+            let mut q = t.prepare(
+                "SELECT g.name, group_concat(p.name, ', ' ORDER BY p.name) FROM groups g JOIN people p ON p.id = g.person
+                 WHERE NOT g.listed AND g.name NOT IN (SELECT name FROM gives) GROUP BY g.name",
+            )?;
+            let old = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(old.collect::<Result<Vec<(String, String)>, _>>()?)
+        };
+        for app in self.helpers.iter().flat_map(|h| &h.1) {
+            if self.cfg.opened_by(app).next().is_none() {
+                tracing::warn!("no group in `gives` is for {app:?}, so its helper is never told of anybody");
+            }
+        }
+        for (group, who) in self.store.change(work).await? {
+            tracing::warn!("the group {group:?} is not in `gives` any more, so it opens nothing for {who}");
+        }
+        Ok(())
+    }
+
+    /// The name in the configuration is somebody else's: they took it first (`people::listed`). What is written there
+    /// for that name is not for them.
+    pub fn mistaken(&self, name: &str, configured: bool) -> bool {
+        !configured && self.cfg.people.iter().any(|p| p.name == name)
+    }
+
+    /// Whom a rule by name means.
+    pub fn called<'a>(&self, name: &'a str, configured: bool) -> &'a str {
+        if self.mistaken(name, configured) { "" } else { name }
     }
 
     /// `path`: with its query, as the visitor sent it.
@@ -106,7 +175,7 @@ impl App {
         };
         let answer = |groups: &[String], proof| {
             let ask = Ask {
-                user: s.map(|s| &s.name[..]),
+                user: s.map(|s| self.called(&s.name, s.configured)),
                 groups,
                 host,
                 path_query: &path,
@@ -115,19 +184,29 @@ impl App {
             };
             self.rules.answer(&ask, proof)
         };
-        let said = answer(s.map_or(&[], |s| &s.groups[..]), proof);
-        let Some(s) = s.filter(|s| said == Answer::SecondFactor && !s.eased.is_empty()) else {
+        let said = answer(s.map_or(&[], |s| s.groups.that_open()), proof);
+        let Some(s) = s.filter(|s| said == Answer::SecondFactor && !s.groups.eased().is_empty()) else {
             return said;
         };
         // Only what these groups alone open: a rule for everybody, or for a group they have from the
         // configuration, asks for both as before.
-        let others: Vec<String> = s.groups.iter().filter(|g| !s.eased.contains(g)).cloned().collect();
         let opens = |groups: &[String]| answer(groups, Proof::Two) == Answer::Open;
-        if opens(&s.eased) && !opens(&others) {
+        if opens(s.groups.eased()) && !opens(s.groups.strict()) {
             Answer::Open
         } else {
             said
         }
+    }
+
+    fn clients_for<'a>(&'a self, group: &'a str) -> impl Iterator<Item = &'a oidc::Client> {
+        let all = self.openid.iter().flat_map(|o| &o.clients);
+        all.filter(move |c| c.opens.iter().any(|o| o.group == group))
+    }
+
+    /// Whether anything this group opens asks for both factors.
+    pub fn both(&self, group: &str) -> bool {
+        let mut opens = self.clients_for(group).flat_map(|c| &c.opens);
+        self.rules.both(group) || opens.any(|o| o.group == group && o.both)
     }
 
     /// To the second factor, and back to this page of ours.
@@ -205,6 +284,7 @@ pub fn router(app: Shared) -> Router {
         .route("/people/resume", post(owner::resume))
         .route("/people/let-in", post(owner::let_in))
         .route("/people/remove", get(owner::sure).post(owner::remove))
+        .route("/people/gone", get(owner::gone_page).post(owner::gone))
         .route("/people/sign-out", post(owner::sign_out))
         .route("/people/new-password", post(owner::new_password))
         .route("/people/lost-key", post(owner::lost_key))

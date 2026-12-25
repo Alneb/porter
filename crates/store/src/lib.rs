@@ -4,6 +4,7 @@
 //! A change is one function run in one transaction on a thread of its own. It is saved whole or not
 //! at all, and it ends even when whoever asked for it is gone (docs/SECURITY.md, 10).
 
+pub mod groups;
 mod secret;
 
 use std::path::Path;
@@ -20,7 +21,11 @@ pub use secret::{Seal, Secret, hash, hash_bytes, new_id, random};
 pub const DAY: i64 = 86400;
 
 /// One per version. A file that has gone out never changes: the next one is added.
-const SCHEMA: [&str; 2] = [include_str!("schema.sql"), include_str!("version_2.sql")];
+const SCHEMA: [&str; 3] = [
+    include_str!("schema.sql"),
+    include_str!("version_2.sql"),
+    include_str!("version_3.sql"),
+];
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
@@ -161,6 +166,49 @@ mod tests {
         assert_eq!(lines(&s).await, 1);
     }
 
+    /// What is on a server that ran version 2 stays, and means the same.
+    #[tokio::test]
+    async fn from_version_2() {
+        let c = Connection::open_in_memory().unwrap();
+        for step in &SCHEMA[..2] {
+            c.execute_batch(step).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 1), ('b', 'bob', 'removed', 1);
+             INSERT INTO groups (person, name, one_ok, listed) VALUES ('a', 'user', 0, 1), ('a', 'films', 1, 0), ('b', 'series', 0, 0);
+             INSERT INTO invites (id, label, groups, places, ask, by, created, until, one_ok)
+               VALUES ('i', 'x', 'films', 1, 0, 'a', 1, 9, 1), ('j', 'y', 'films', 1, 0, 'a', 1, 9, 0);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        let s = Store::ready(c).unwrap();
+        s.change(|t| {
+            let one = |q: &str| Ok::<String, anyhow::Error>(t.query_row(q, [], |r| r.get(0))?);
+            assert_eq!(
+                one("SELECT group_concat(eased, '|' ORDER BY id) FROM invites")?,
+                "films|"
+            );
+            assert_eq!(
+                one("SELECT group_concat(name || one_ok || listed, '|' ORDER BY name) FROM groups")?,
+                "films10|series00|user01"
+            );
+            assert_eq!(
+                one("SELECT CAST(count(*) AS TEXT) FROM gone")?,
+                "0",
+                "bob was removed before"
+            );
+            assert_eq!(
+                one("SELECT group_concat(person || name, '|' ORDER BY person, name) FROM held")?,
+                "afilms|auser|bseries",
+                "what they had is remembered, also of who was removed with it"
+            );
+            assert_eq!(one("SELECT CAST(user_version AS TEXT) FROM pragma_user_version")?, "3");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn who_hangs_up_does_not_stop_it() {
         let s = Store::memory().unwrap();
@@ -189,6 +237,36 @@ mod tests {
             let n = s.change(|t| Ok(t.query_row("SELECT count(*) FROM backup_emails", [], |r| r.get::<_, i64>(0))?));
             assert_eq!(n.await.unwrap(), 1);
         }
+        for end in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{end}", f.display()));
+        }
+    }
+
+    /// Version 2 had one choice for a whole invite: it means the same afterwards, for each of its groups.
+    #[tokio::test]
+    async fn open_invites_keep_their_meaning() {
+        let f = std::env::temp_dir().join(format!("porter-{}.db", new_id().unwrap()));
+        let c = Connection::open(&f).unwrap();
+        c.execute_batch(&SCHEMA[..2].concat()).unwrap();
+        c.pragma_update(None, "user_version", 2).unwrap();
+        for (id, one_ok) in [("easy", 1), ("strict", 0)] {
+            let q = "INSERT INTO invites (id, label, groups, places, ask, by, created, until, one_ok)
+                     VALUES (?1, 'x', 'films' || char(10) || 'series', 3, 0, 'o', 0, 9, ?2)";
+            c.execute(q, params![id, one_ok]).unwrap();
+        }
+        drop(c);
+        let s = Store::open(&f).unwrap();
+        let all = s.change(|t| {
+            let mut q = t.prepare("SELECT id, groups, eased, places FROM invites ORDER BY id")?;
+            let all = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(all.collect::<Result<Vec<(String, String, String, i64)>, _>>()?)
+        });
+        let both = "films\nseries".to_string();
+        let want = [
+            ("easy".into(), both.clone(), both.clone(), 3),
+            ("strict".into(), both, String::new(), 3),
+        ];
+        assert_eq!(all.await.unwrap(), want);
         for end in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{end}", f.display()));
         }

@@ -5,17 +5,19 @@
 
 use std::sync::Arc;
 
-use ::inside::{Accounts, AskPassword, KEY, NewDevice, Person};
+use ::inside::{Accounts, AskPassword, Ended, Gone, How, KEY, NewDevice, Person};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
+use people::gone::{self as removed, Said};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use signin::password::Checked;
 use signin::tries;
+use store::groups::Groups;
 use store::{Kind, Transaction, note};
 use subtle::ConstantTimeEq;
 use web::Lang;
@@ -40,20 +42,35 @@ pub fn router(app: Shared, key: String, groups: Vec<String>) -> Router {
         .route("/inside/people", post(everybody))
         .route("/inside/password", post(password))
         .route("/inside/new-device", post(new_device))
+        .route("/inside/gone", get(gone).post(ended))
         .layer(DefaultBodyLimit::max(16 * 1024))
         .with_state(Inside { app, groups, key })
 }
 
 impl Inside {
-    fn concerns(&self, groups: &[String]) -> bool {
-        groups.iter().any(|g| self.groups.contains(g))
+    fn concerns(&self, groups: &Groups) -> bool {
+        groups.that_open().iter().any(|g| self.groups.contains(g))
     }
 
     fn read<T: DeserializeOwned>(&self, h: &HeaderMap, body: &Bytes) -> Option<T> {
-        let given = h.get(KEY)?.as_bytes();
-        let same = bool::from(store::hash_bytes(given).ct_eq(&store::hash_bytes(self.key.as_bytes())));
-        serde_json::from_slice(body).ok().filter(|_| same)
+        serde_json::from_slice(body).ok().filter(|_| has_key(h, &self.key))
     }
+
+    /// The apps that whoever asks answers for. `None`: no key of ours.
+    fn apps(&self, h: &HeaderMap) -> Option<Vec<String>> {
+        if has_key(h, &self.key) {
+            return Some(self.app.its_app().into_iter().collect());
+        }
+        let it = self.app.helpers.iter().find(|(key, _)| has_key(h, key))?;
+        Some(it.1.clone())
+    }
+}
+
+fn has_key(h: &HeaderMap, key: &str) -> bool {
+    let given = h.get(KEY).map(|k| k.as_bytes()).unwrap_or_default();
+    store::hash_bytes(given)
+        .ct_eq(&store::hash_bytes(key.as_bytes()))
+        .into()
 }
 
 fn say(v: &impl Serialize) -> Answered {
@@ -77,7 +94,7 @@ async fn everybody(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answer
         guest: p.guest,
         out_at: p.out_at,
         known_as: p.known_as,
-        groups: p.groups,
+        groups: p.groups.that_open().to_vec(),
     });
     say(&all.collect::<Vec<_>>())
 }
@@ -88,12 +105,18 @@ async fn password(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answere
     };
     let (a, now, ip) = (&i.app, now(), q.ip.to_canonical());
     let name = q.name.trim().to_lowercase();
-    let typed = name.clone();
+    // A count of its own beside the browsers': what an app says of itself is easier to know than a cookie.
+    let counted = if q.known {
+        format!("{name}, in an app")
+    } else {
+        name.clone()
+    };
+    let taken = counted.clone();
     // As on the sign-in page: counted first, per address and per account.
-    let me = i.clone();
+    let (me, known) = (i.clone(), q.known);
     let looked = a.store.change(move |t| {
-        let allowed = tries::take(t, ip, &typed, false, now)?;
-        let Some(n) = people::named(t, &typed)? else {
+        let allowed = tries::take(t, ip, &taken, known, now)?;
+        let Some(n) = people::named(t, &name)? else {
             return Ok((allowed, None));
         };
         if !allowed {
@@ -115,7 +138,7 @@ async fn password(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answere
     };
     let work = move |t: &Transaction| match person.filter(|_| right) {
         Some(p) => {
-            tries::give_back(t, ip, &name, false)?;
+            tries::give_back(t, ip, &counted, known)?;
             note(
                 t,
                 now,
@@ -164,4 +187,59 @@ async fn new_device(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answe
     };
     i.app.store.change(work).await?;
     say(&())
+}
+
+async fn gone(State(i): State<Inside>, h: HeaderMap) -> Answered {
+    let Some(apps) = i.apps(&h) else {
+        return Ok(no());
+    };
+    let all = i.app.store.change(removed::all).await?;
+    let all = all.into_iter().filter_map(|g| {
+        let theirs = i.app.followers_of(&g.held);
+        let open = apps.iter().filter(|a| theirs.contains(a) && !g.done_in(a));
+        let open: Vec<_> = open.cloned().collect();
+        (!open.is_empty()).then_some(Gone {
+            id: g.id,
+            name: g.name,
+            known_as: g.known_as,
+            groups: g.groups,
+            how: match g.how {
+                removed::How::Archive => How::Archive,
+                removed::How::Delete => How::Delete,
+            },
+            at: g.at,
+            apps: open,
+        })
+    });
+    say(&all.collect::<Vec<_>>())
+}
+
+async fn ended(State(i): State<Inside>, h: HeaderMap, body: Bytes) -> Answered {
+    let Some(apps) = i.apps(&h) else {
+        return Ok(no());
+    };
+    let Some(q) = serde_json::from_slice::<Ended>(&body)
+        .ok()
+        .filter(|q| apps.contains(&q.app))
+    else {
+        return Ok(no());
+    };
+    let text = if q.done { q.note } else { q.error }.unwrap_or_default();
+    let said = Said {
+        app: q.app,
+        done: q.done,
+        text: text.chars().filter(|c| !c.is_control()).take(200).collect(),
+    };
+    let how = match q.how {
+        How::Archive => removed::How::Archive,
+        How::Delete => removed::How::Delete,
+    };
+    let app = i.app.clone();
+    let known = i.app.store.change(move |t| {
+        let all = removed::all(t)?;
+        let theirs = all.iter().find(|g| g.name == q.name).map(|g| app.followers_of(&g.held));
+        // An app they never had was not asked for.
+        Ok(theirs.is_some_and(|a| a.contains(&said.app)) && removed::said(t, &q.name, how, &said, now())?)
+    });
+    say(&known.await?)
 }

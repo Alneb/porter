@@ -1416,6 +1416,7 @@ dependencies = [
  "toml",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "web",
 ]
 
@@ -1853,6 +1854,7 @@ dependencies = [
  "signin",
  "store",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

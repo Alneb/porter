@@ -115,7 +115,7 @@ async fn guest(m: &Me) -> Result<bool> {
 /// outlives everything porter knows of it, so whether they are signed in there is anybody's guess.
 fn apps(m: &Me) -> (Vec<String>, Vec<String>) {
     let all = m.v.app.openid.iter().flat_map(|o| &o.clients);
-    let theirs = all.filter(|c| c.may(&m.s.groups, &[]).is_some());
+    let theirs = all.filter(|c| c.may(&m.s.groups).is_some());
     let (told, stay): (Vec<_>, Vec<_>) = theirs.partition(|c| c.logout.is_some());
     let names = |all: Vec<&oidc::Client>| all.into_iter().map(|c| c.name.clone()).collect();
     (names(told), names(stay))

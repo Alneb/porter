@@ -89,6 +89,12 @@ fn wish(a: &App, sealed: &str, now: i64) -> Option<Wish> {
     })
 }
 
+/// The name of the app that an address of our own page is about.
+pub fn app_of(a: &App, rd: &str, now: i64) -> Option<String> {
+    let sealed = rd.strip_prefix(&a.cfg.origin)?.strip_prefix("/app?ask=")?;
+    Some(wish(a, sealed, now)?.client.name)
+}
+
 fn too_old(v: &Visit) -> Response {
     let t = |en, es| v.look.lang.t(en, es);
     let text = t(
@@ -102,7 +108,7 @@ fn too_old(v: &Visit) -> Response {
 }
 
 fn needs(w: &Wish, o: &Other, code: bool, key: bool) -> Needs {
-    let Some(both) = w.client.may(&o.session.groups, &o.session.eased) else {
+    let Some(both) = w.client.may(&o.session.groups) else {
         return Needs::Never;
     };
     if w.r.too_old(o.session.proved_at()) {
@@ -132,6 +138,7 @@ async fn choices(v: &Visit, w: &Wish) -> Result<Vec<(Choice, Other)>> {
             id: o.account.id.clone(),
             name: o.account.name.clone(),
             last: last.as_ref() == Some(&o.session.person),
+            in_use: o.account.in_use,
             needs: needs(w, &o, code, !keys.is_empty()),
         };
         all.push((c, o));
@@ -163,10 +170,7 @@ async fn go(v: &Visit, w: &Wish, s: &Session, proof: Option<Given>) -> Answered 
         let Some(s) = session::accounts(t, main, now)?.into_iter().find(|s| s.id == id) else {
             return Ok(None);
         };
-        if client
-            .may(&s.groups, &s.eased)
-            .is_none_or(|both| both && s.second_at.is_none())
-        {
+        if client.may(&s.groups).is_none_or(|both| both && s.second_at.is_none()) {
             return Ok(None);
         }
         session::took_for(t, main, &client.id, &s.person)?;

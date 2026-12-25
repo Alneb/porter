@@ -3,6 +3,7 @@
 
 use anyhow::{Result, anyhow};
 use axum::extract::{Form, Query};
+use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use people::about::{self, About, FIELDS};
@@ -16,7 +17,7 @@ use web::about as pages;
 use web::sign::{Sorry, sorry};
 
 use crate::act::Act;
-use crate::answer::{Answered, to};
+use crate::answer::{Answered, to, to_signin};
 use crate::letters::Event;
 use crate::me::{Me, OPEN, SEND, prove_first};
 use crate::owner::Owner;
@@ -204,7 +205,7 @@ pub async fn their_email_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered 
     };
     let a = &v.app;
     // An owner's own address, only from their own page: that one asks for a proof.
-    if !v.good(&f) || who.groups.contains(&a.cfg.owner_group) {
+    if !v.good(&f) || who.groups.owns(&a.cfg.owner_group) {
         return Ok(to("/people"));
     }
     email_send(&v, &who, true, &f.email).await
@@ -288,7 +289,7 @@ fn place(m: &Me) -> String {
     format!("codes:new:{}", m.s.id)
 }
 
-fn codes_show(m: &Me, secret: &[u8], say: Option<&str>) -> Answered {
+fn codes_show(m: &Me, rd: &str, secret: &[u8], say: Option<&str>) -> Answered {
     let text = code::base32(secret);
     let app = &m.v.app;
     let host = app.cfg.origin.trim_start_matches("https://");
@@ -301,27 +302,37 @@ fn codes_show(m: &Me, secret: &[u8], say: Option<&str>) -> Answered {
     let sealed = URL_SAFE_NO_PAD.encode(app.seal.close(secret, &place(m))?);
     Ok(m.v.show(
         say.is_some(),
-        pages::codes(&m.v.look, &text, &sealed, (qr.width(), &dark), m.code, say),
+        pages::codes(&m.v.look, rd, &text, &sealed, (qr.width(), &dark), m.code, say),
     ))
 }
 
-pub async fn codes(m: Me) -> Answered {
+/// `rd`: an app's sign-in that asks for them, to go on with afterwards.
+pub async fn codes(m: Me, Query(q): Query<Asked>) -> Answered {
     if !m.fresh(OPEN) {
-        return Ok(prove_first("/codes"));
+        return Ok(codes_first(&q.rd));
     }
+    let m = m.at(format!("/codes?rd={}", web::encode(&q.rd)));
     if !m.may_add().await? {
         return Ok(m.not_here());
     }
     let mut secret = zeroize::Zeroizing::new([0u8; 20]);
     store::random(&mut secret[..])?;
-    codes_show(&m, &secret[..], None)
+    codes_show(&m, &q.rd, &secret[..], None)
+}
+
+fn codes_first(rd: &str) -> Response {
+    if rd.is_empty() {
+        prove_first("/codes")
+    } else {
+        to_signin(rd)
+    }
 }
 
 /// On only after a right code: a phone that did not take it would lock its person out.
 pub async fn codes_on(m: Me, Form(f): Form<Sent>) -> Answered {
     let a = &m.v.app;
     if !m.v.good(&f) || !m.fresh(SEND) {
-        return Ok(prove_first("/codes"));
+        return Ok(codes_first(&f.rd));
     }
     if !m.may_add().await? {
         return Ok(m.not_here());
@@ -348,15 +359,16 @@ pub async fn codes_on(m: Me, Form(f): Form<Sent>) -> Answered {
         Ok(Ok(session::raise(t, &main, now)?))
     });
     match done.await? {
-        Ok(Some(c)) => m.v.proved(&c, "/password"),
+        Ok(Some(c)) if f.rd.is_empty() => m.v.proved(&c, "/password"),
+        Ok(Some(c)) => m.v.let_in(&c, &f.rd).await,
         Ok(None) => Ok(to("/signin")),
-        Err(Sorry::TooMany) => codes_show(&m, &secret, Some(sorry(&m.v.look, Sorry::TooMany))),
+        Err(Sorry::TooMany) => codes_show(&m, &f.rd, &secret, Some(sorry(&m.v.look, Sorry::TooMany))),
         Err(_) => {
             let say = m.v.look.lang.t(
                 "That is not the code. Is the phone's clock right?",
                 "Ese no es el código. ¿Está bien la hora del teléfono?",
             );
-            codes_show(&m, &secret, Some(say))
+            codes_show(&m, &f.rd, &secret, Some(say))
         }
     }
 }

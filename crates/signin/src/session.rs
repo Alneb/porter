@@ -8,6 +8,7 @@
 //! password, switch account or sign in to an app (30).
 
 use anyhow::{Result, bail};
+use store::groups::Groups;
 use store::{OptionalExtension, Secret, Transaction, params};
 
 #[derive(Debug, Clone, Copy)]
@@ -31,9 +32,9 @@ pub struct Session {
     pub id: String,
     pub person: String,
     pub name: String,
-    pub groups: Vec<String>,
-    /// Those for which one factor is enough, though the configuration says two.
-    pub eased: Vec<String>,
+    /// The configuration means this person by their name.
+    pub configured: bool,
+    pub groups: Groups,
     pub first_at: i64,
     /// A second factor was given in this session, then.
     pub second_at: Option<i64>,
@@ -192,7 +193,7 @@ pub fn of(t: &Transaction, person: &str, now: i64) -> Result<Vec<Session>> {
 
 fn read(t: &Transaction, which: &str, value: impl store::sqlite::ToSql, now: i64) -> Result<Vec<Session>> {
     let mut q = t.prepare_cached(&format!(
-        "SELECT s.id, p.id, p.name, s.first_at, s.second_at, s.created, s.seen, s.until, s.label
+        "SELECT s.id, p.id, p.name, s.first_at, s.second_at, s.created, s.seen, s.until, s.label, p.listed = 1
          FROM sessions s JOIN browsers b ON b.id = s.browser JOIN people p ON p.id = s.person
          WHERE {which} AND {WORKS} ORDER BY s.seen DESC, s.id"
     ))?;
@@ -201,8 +202,8 @@ fn read(t: &Transaction, which: &str, value: impl store::sqlite::ToSql, now: i64
             id: r.get(0)?,
             person: r.get(1)?,
             name: r.get(2)?,
-            groups: Vec::new(),
-            eased: Vec::new(),
+            configured: r.get(9)?,
+            groups: Groups::default(),
             first_at: r.get(3)?,
             second_at: r.get(4)?,
             created: r.get(5)?,
@@ -212,15 +213,8 @@ fn read(t: &Transaction, which: &str, value: impl store::sqlite::ToSql, now: i64
         })
     })?;
     let mut found = found.collect::<Result<Vec<_>, _>>()?;
-    let mut q = t.prepare_cached("SELECT name, one_ok FROM groups WHERE person = ?1 ORDER BY name")?;
     for s in &mut found {
-        for g in q.query_map([&s.person], |r| Ok((r.get(0)?, r.get(1)?)))? {
-            let (name, one_ok): (String, bool) = g?;
-            if one_ok {
-                s.eased.push(name.clone());
-            }
-            s.groups.push(name);
-        }
+        s.groups = Groups::read(t, &s.person)?;
     }
     Ok(found)
 }
@@ -358,7 +352,10 @@ pub(crate) mod tests {
                 "INSERT INTO people (id, name, state, created) VALUES (?1, 'ana', 'active', 0)",
                 [&id],
             )?;
-            t.execute("INSERT INTO groups (person, name) VALUES (?1, 'user')", [&id])?;
+            t.execute(
+                "INSERT INTO groups (person, name, listed) VALUES (?1, 'user', 1)",
+                [&id],
+            )?;
             Ok(())
         })
         .await
@@ -387,7 +384,7 @@ pub(crate) mod tests {
             let one = begin(t, None, &ana, false, DAY, "", 100)?;
             let f = main_of(t, &one, 100).unwrap();
             assert_eq!((f.name.as_str(), f.second_at), ("ana", None));
-            assert_eq!(f.groups, ["user"]);
+            assert_eq!(f.groups.that_open(), ["user"]);
             let two = raise(t, one.main.expose(), 200)?.unwrap();
             assert!(main_of(t, &one, 200).is_none(), "the old cookie is dead");
             assert!(site_of(t, &one, 200).is_none(), "both of them");

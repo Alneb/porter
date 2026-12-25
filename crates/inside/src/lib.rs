@@ -2,6 +2,7 @@
 //! What `porter serve` and its helpers say to each other: the pass that tells who opened a page, and the
 //! questions on porter's inner address (`/inside/...`), asked with the helpers' key.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -49,8 +50,47 @@ pub struct Accounts {
     pub app: String,
     /// Accounts in its app that may be given to somebody: nobody's yet, and no administrator's.
     pub free: Vec<String>,
-    /// People who have one, by their name here.
-    pub taken: Vec<String>,
+    /// People who have one: their name here, and the account's name there (empty: it was deleted).
+    pub has: BTreeMap<String, String>,
+}
+
+/// What a helper does in its app with the account of somebody who was removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum How {
+    /// Locked, everything kept.
+    Archive,
+    Delete,
+}
+
+/// `GET /inside/gone`: removed, and at least one of the helper's apps has not said that it is done.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gone {
+    /// What apps know them by (`sub`).
+    pub id: String,
+    pub name: String,
+    pub known_as: Option<String>,
+    /// All they were in.
+    pub groups: Vec<String>,
+    pub how: How,
+    pub at: i64,
+    /// Of the helper's apps, those still to do.
+    pub apps: Vec<String>,
+}
+
+/// `POST /inside/gone`: what came of it. Answered with `false` when they are not to go in this way any more.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Ended {
+    pub app: String,
+    pub name: String,
+    pub how: How,
+    pub done: bool,
+    /// Why not. The owner reads it.
+    #[serde(default)]
+    pub error: Option<String>,
+    /// With `done`: something the owner should know.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 impl Person {
@@ -65,6 +105,9 @@ pub struct AskPassword {
     pub name: String,
     pub password: Zeroizing<String>,
     pub ip: IpAddr,
+    /// The helper saw them sign in on this device or from this address before.
+    #[serde(default)]
+    pub known: bool,
 }
 
 /// `/inside/new-device`: they signed in on one not seen before, and get a mail about it.

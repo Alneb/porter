@@ -4,14 +4,17 @@
 
 pub mod about;
 pub mod backup;
+pub mod gone;
 pub mod invite;
 pub mod listed;
 
 use std::fmt;
 
+use crate::gone::How;
 use anyhow::Result;
 use signin::link::{self, Purpose};
 use signin::{session, tries};
+use store::groups::Groups;
 use store::sqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
 use store::{Kind, OptionalExtension, Transaction, note, params, ring};
 
@@ -94,11 +97,9 @@ pub struct Person {
     pub out_at: i64,
     /// Came with an invite.
     pub guest: bool,
-    pub groups: Vec<String>,
-    /// Those for which one factor is enough, though the configuration says two.
-    pub eased: Vec<String>,
-    /// Those the configuration gives.
-    pub listed: Vec<String>,
+    /// The configuration means this person by their name.
+    pub configured: bool,
+    pub groups: Groups,
     /// Their account in a helper's app from before, by its name there.
     pub known_as: Option<String>,
     pub about: about::About,
@@ -124,7 +125,8 @@ impl Person {
 pub fn get(t: &Transaction, id: &str) -> Result<Option<Person>> {
     let p = t
         .prepare_cached(
-            "SELECT name, email, email_ok, state, until, out_at, invite IS NOT NULL, known_as FROM people WHERE id = ?1",
+            "SELECT name, email, email_ok, state, until, out_at, invite IS NOT NULL, known_as, listed = 1
+             FROM people WHERE id = ?1",
         )?
         .query_row([id], |r| {
             Ok(Person {
@@ -136,26 +138,15 @@ pub fn get(t: &Transaction, id: &str) -> Result<Option<Person>> {
                 until: r.get(4)?,
                 out_at: r.get(5)?,
                 guest: r.get(6)?,
-                groups: Vec::new(),
-                eased: Vec::new(),
-                listed: Vec::new(),
+                configured: r.get(8)?,
+                groups: Groups::default(),
                 known_as: r.get(7)?,
                 about: about::About::new(),
             })
         })
         .optional()?;
     let Some(mut p) = p else { return Ok(None) };
-    let mut q = t.prepare_cached("SELECT name, one_ok, listed FROM groups WHERE person = ?1 ORDER BY name")?;
-    for g in q.query_map([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
-        let (name, one_ok, listed): (String, bool, bool) = g?;
-        if one_ok {
-            p.eased.push(name.clone());
-        }
-        if listed {
-            p.listed.push(name.clone());
-        }
-        p.groups.push(name);
-    }
+    p.groups = Groups::read(t, id)?;
     p.about = about::of(t, id)?;
     Ok(Some(p))
 }
@@ -236,23 +227,29 @@ pub fn let_in(t: &Transaction, by: By, id: &str, now: i64) -> Result<()> {
 
 /// Nothing works from here on. The row stays, so the name cannot be taken by somebody who would then
 /// inherit their accounts in the apps.
-pub fn remove(t: &Transaction, by: By, id: &str, now: i64) -> Result<()> {
+///
+/// `how`: what the apps do. Somebody still waiting was in none of them, so there is nothing to do.
+pub fn remove(t: &Transaction, by: By, id: &str, how: How, now: i64) -> Result<()> {
     if by.id == id {
         return Err(No::Yourself.into());
     }
-    gone(t, id, now)?;
+    let waiting = get(t, id)?.is_some_and(|p| p.state == State::Waiting);
+    end(t, id, (!waiting).then_some(how), now)?;
     note(t, now, by.id, Kind::People, &format!("removed {id}"), by.place)
 }
 
-/// By themselves. The owner hears of it: what they had inside the apps is still there.
+/// By themselves. The owner hears of it: what they had inside the apps is locked, and only the owner can delete it.
 pub fn leave(t: &Transaction, by: By, now: i64) -> Result<()> {
-    gone(t, by.id, now)?;
-    let what = "deleted their own account; what they had inside the apps is still there";
+    end(t, by.id, Some(How::Archive), now)?;
+    let what = "deleted their own account; what they had inside the apps is kept, see People, Removed";
     ring(t, now, by.id, Kind::People, what, by.place)
 }
 
-fn gone(t: &Transaction, id: &str, now: i64) -> Result<()> {
+fn end(t: &Transaction, id: &str, how: Option<How>, now: i64) -> Result<()> {
     change_state(t, id, &[State::Active, State::Paused, State::Waiting], State::Removed)?;
+    if let Some(how) = how {
+        gone::remember(t, id, how, now)?;
+    }
     shut(t, id, now)?;
     // Their address may come back with another invite.
     t.execute(

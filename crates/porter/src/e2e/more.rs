@@ -425,7 +425,7 @@ async fn ticking_groups_for_somebody_in_the_configuration() {
     assert!(page.contains("<strong>Jellyfin: series</strong>") && !page.contains("gives:series"));
     for form in [
         &[("id", "b2")][..],
-        &[("id", "b2"), ("gives:series", "1"), ("one_ok", "1")],
+        &[("id", "b2"), ("gives:series", "1"), ("one:series", "1")],
     ] {
         o.send(one, "/people/opens", form).await;
         assert_eq!(groups("b2").await.unwrap(), "other series");
@@ -467,6 +467,7 @@ async fn a_backup_email() {
     let sent = p.letters().await;
     let to: Vec<_> = sent[before..].iter().map(|l| &l.to[..]).collect();
     assert_eq!(to, ["ana@example.net", "ana@else.example"], "a warning, and the link");
+    assert!(sent[before + 1].text.contains("\"ana\""), "whose account");
     let link = link_in(&sent[before + 1].text, "confirm-backup");
     let code = link.split('=').nth(1).unwrap().to_string();
 

@@ -29,6 +29,8 @@ pub struct Choice {
     pub id: String,
     pub name: String,
     pub last: bool,
+    /// The one this browser uses now: only that one can be changed.
+    pub in_use: bool,
     pub needs: Needs,
 }
 
@@ -101,7 +103,10 @@ pub fn prove(l: &Look, app: &str, ask: &str, c: &Choice, say: Option<Sorry>) -> 
             @if code { (form("code", t("Code from your app", "Código de tu app"), true)) }
             @if code && key { div.or { (t("or", "o")) } }
             @if key { (key_form(l, &format!("/app/key?id={}", c.id), &format!("/app/key/ask?id={}", c.id), ask, t("Use a security key", "Usar una llave de seguridad"), !code)) }
-            @if !pin && !code && !key { p { (t("This account has no key or codes yet, and this app asks for one.", "Esta cuenta aún no tiene llave ni códigos, y esta app los pide.")) } }
+            @if !pin && !code && !key { p { (t("This account has no key or codes yet, and this app asks for one.", "Esta cuenta aún no tiene llave ni códigos, y esta app los pide.")) }
+                @let back = encode(&back(l, ask));
+                @if c.in_use { a.btn.main.full href=(format!("/codes?rd={back}")) { (t("Set up codes now", "Configurar códigos ahora")) } }
+                @else { a.btn.main.full href=(format!("/signin?rd={back}")) { (t("Sign in with it to set one up", "Entrar con ella para configurarlos")) } } }
             div.end-links { a href=(format!("/app?ask={ask}&choose=1")) { (t("Use another account", "Usar otra cuenta")) } }
         },
     )

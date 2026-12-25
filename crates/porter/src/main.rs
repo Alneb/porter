@@ -64,7 +64,9 @@ async fn main() -> Result<()> {
         }
         _ => bail!(
             "usage: porter serve|check CONFIG, porter health URL, porter jellyfin|jellyfin-check FILE, porter jellyfin-report < LOG, \
-             porter password|recover CONFIG NAME"
+             porter password|recover CONFIG NAME\n\
+             check does not open the database: it cannot see that a name in `people` is taken by somebody who was \
+             invited or removed. serve leaves such a person out, writes an error and tells the owner."
         ),
     }
 }

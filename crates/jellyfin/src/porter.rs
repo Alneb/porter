@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use axum::http::{HeaderMap, HeaderName, Method, StatusCode};
-use inside::{Accounts, AskPassword, KEY, NewDevice, PASS, Pass, Person, open_pass};
+use inside::{Accounts, AskPassword, Ended, Gone, KEY, NewDevice, PASS, Pass, Person, open_pass};
 use serde::{Deserialize, Serialize};
 
 use crate::call::Neighbour;
@@ -47,13 +47,32 @@ impl Porter {
         Ok(self.all(None).await?.into_iter().find(|p| p.name == name))
     }
 
+    /// Removed there, and not ended here yet.
+    pub async fn gone(&self) -> Result<Vec<Gone>> {
+        let (path, key) = ("/inside/gone", [(HeaderName::from_static(KEY), &self.key[..])]);
+        let (status, answer) = self.at.send(Method::GET, path, &key, None).await?;
+        match status {
+            StatusCode::OK => serde_json::from_slice(&answer).context("porter's list of who is gone"),
+            // An older porter.
+            StatusCode::NOT_FOUND => Ok(Vec::new()),
+            _ => bail!("porter answered {path} with {status}"),
+        }
+    }
+
+    /// `false`: porter wants something else by now.
+    pub async fn ended(&self, e: &Ended) -> Result<bool> {
+        self.ask("gone", e).await
+    }
+
     /// Porter counts wrong ones per address and per account; past its limits the answer is no. Says
     /// nothing about being paused.
-    pub async fn check(&self, name: &str, password: &str, ip: IpAddr) -> Result<bool> {
+    /// `known`: they signed in on this device or from this address before.
+    pub async fn check(&self, name: &str, password: &str, ip: IpAddr, known: bool) -> Result<bool> {
         let q = AskPassword {
             name: name.into(),
             password: password.to_string().into(),
             ip,
+            known,
         };
         self.ask("password", &q).await
     }

@@ -14,8 +14,9 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 ## Guessing
 6. Unknown names cost the same work: a real hash of a dummy. No page, mail, time or status tells whether an account exists.
 7. Tries are counted before the hash, per address block (IPv6 /64 and /48) and per account, separately. A browser that has signed in to the
-   account before has a count of its own, and keys have none: a stranger cannot lock the owner out. Jellyfin's apps are no browser and share
-   the strangers' count: there a stranger can, for a quarter of an hour at a time.
+   account before has a count of its own, and keys have none: a stranger cannot lock the owner out. Jellyfin's gate counts
+   the same way, and apart for a device or address that signed in to the account before; a code made in the browser works all the same.
+   A ban by address counts only what no other page can have made a visitor's browser do.
 8. App codes are counted per account too, also per day, and each works once (the last used step is stored in the same write).
 9. Few password hashes run at once, with a short queue, then 503: many tries must not use up the memory.
 
@@ -37,6 +38,7 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 ## Requests
 17. Every form: `Origin` must be porter's, `Sec-Fetch-Site` same-origin, and a token bound to the session. All sites here share a domain, so
     SameSite alone protects nothing.
+    The token's key is made from the sealing key, so an open form outlives a restart.
     The calls for apps (`/api/firstfactor` and its like) have no token: they take only JSON, which a page elsewhere may not send without our
     leave, and refuse any `Origin` or `Sec-Fetch-Site` that is not ours.
 18. The visitor's address comes from one header nginx overwrites, on a socket only nginx reaches. Missing, doubled or odd: refused, never home.

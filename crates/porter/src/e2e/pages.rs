@@ -216,7 +216,14 @@ async fn from_invite_to_removal() {
 
     let mut eva = p.browser(AWAY);
     let page = eva.see(&join).await;
-    assert!(page.body.contains("Jellyfin: films") && page.body.contains("So admin can contact you more easily."));
+    assert!(page.body.contains("By admin") && page.body.contains("So admin can contact you more easily."));
+    for g in &p.app.cfg.gives {
+        assert!(
+            !page.body.contains(&g.name) && !page.body.contains(&g.group),
+            "invited as {}",
+            g.name
+        );
+    }
     let code = join.split('=').nth(1).unwrap().to_string();
     let form = |name: &'static str, pw: &'static str| {
         vec![
@@ -237,7 +244,12 @@ async fn from_invite_to_removal() {
     }
     let f = form("eva", "long enough pw");
     let f: Vec<_> = f.iter().map(|(k, v)| (*k, &v[..])).collect();
-    assert_eq!(eva.send(&join, "/join", &f).await.to, "/signin");
+    let made = eva.send(&join, "/join", &f).await;
+    assert!(
+        made.status == 200 && made.body.contains("Your name is <strong>"),
+        "{}",
+        made.body
+    );
     assert_eq!(eva.see(&join).await.status, 404, "used up");
     assert_eq!(eva.sign_in("eva", "long enough pw", "").await.to, "/me");
 
@@ -321,6 +333,11 @@ async fn names_email_and_codes() {
     );
     let link = link_in(&sent[before + 1].text, "confirm");
     let code = link.split('=').nth(1).unwrap().to_string();
+    // Whoever has that address may not be ana: the mail and the page say whose account asks.
+    let asks = format!("The account \"ana\" at {ORIGIN}");
+    assert!(sent[before + 1].text.starts_with(&asks), "{}", sent[before + 1].text);
+    let page = p.browser(AWAY).see(&link).await.body;
+    assert!(page.contains("<strong>new@example.org</strong>") && page.contains("<strong>ana</strong>"));
     assert_eq!(b.send(&link, "/confirm", &[("code", &code)]).await.status, 200);
     assert!(b.see("/about").await.body.contains("new@example.org"));
 
@@ -340,17 +357,7 @@ async fn names_email_and_codes() {
             .to,
         "/codes"
     );
-    let session = "SELECT id FROM sessions WHERE person = 'a1'";
-    let app = p.app.clone();
-    let now = crate::app::now();
-    let typed = p.app.store.change(move |t| {
-        use base64::Engine;
-        let id: String = t.query_row(session, [], |r| r.get(0))?;
-        let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&sealed)?;
-        let secret = app.seal.open(&raw, &format!("codes:new:{id}"))?;
-        Ok((sealed, signin::code::now_for_tests(&secret, now)))
-    });
-    let (sealed, typed) = typed.await.unwrap();
+    let typed = p.new_code(&sealed, "ana").await;
     assert_eq!(
         b.send("/codes", "/codes", &[("prompt", &sealed), ("code", &typed)])
             .await
@@ -412,7 +419,7 @@ async fn a_password_is_enough() {
     o.send(one, "/people/opens", &[("id", "b2"), ("gives:films", "1")])
         .await;
     assert_ne!(b.open(PHOTOS).await.status, 200, "both, unless said otherwise");
-    let form = [("id", "b2"), ("gives:films", "1"), ("one_ok", "1")];
+    let form = [("id", "b2"), ("gives:films", "1"), ("one:films", "1")];
     o.send(one, "/people/opens", &form).await;
     assert_eq!(b.open(PHOTOS).await.status, 200);
     assert_ne!(
@@ -427,7 +434,7 @@ async fn a_password_is_enough() {
     assert_ne!(b.open(PHOTOS).await.status, 200, "and back, for a session that is open");
 
     // The same on an invite.
-    let form = [("name", "Eva"), ("gives:films", "1"), ("days", "7"), ("one_ok", "1")];
+    let form = [("name", "Eva"), ("gives:films", "1"), ("days", "7"), ("one:films", "1")];
     let made = o.send("/people/invite", "/people/invite", &form).await.body;
     let link = link_in(&made, "join");
     let code = link.split('=').nth(1).unwrap().to_string();
@@ -458,7 +465,7 @@ async fn an_invite_for_an_account_they_had() {
     *p.app.accounts.lock().unwrap() = ::inside::Accounts {
         app: "Films".into(),
         free: vec!["Old Eva".into()],
-        taken: vec![],
+        has: [("bob".into(), "Bobby".into())].into(),
     };
     let choose = o.see(page).await.body;
     assert!(choose.contains("Old Eva") && choose.contains("Their account in Films"));
@@ -475,7 +482,16 @@ async fn an_invite_for_an_account_they_had() {
         let r = o.send(page, page, &form(account, group)).await.body;
         assert!(!r.contains("/join?"), "{account} {group}");
     }
+    // Who has one sees which, and has nothing to choose.
+    let bob = "/people/one?id=b2";
+    let has = o.see(bob).await.body;
+    assert!(has.contains("Account in Films") && has.contains("Bobby"));
+    assert!(!has.contains("known_as") && !has.contains("Old Eva"));
     let made = o.send(page, page, &form("Old Eva", "gives:films")).await.body;
+    assert!(
+        !o.see(page).await.body.contains("Old Eva"),
+        "meant for somebody already"
+    );
     let link = link_in(&made, "join");
     let whose = |t: &store::Transaction| {
         let q = "SELECT name FROM people WHERE known_as = 'Old Eva'";

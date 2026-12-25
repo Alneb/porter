@@ -131,15 +131,25 @@ pub fn from_an_app(h: &HeaderMap, origin: &str) -> bool {
     get("origin").is_none_or(|o| o == origin) && get("sec-fetch-site").is_none_or(|s| s == "same-origin")
 }
 
-/// Form tokens: tied to the browser and to the session that saw the form. The key lives as long as
-/// the program; after a restart a form must be loaded again.
+/// May what this request got wrong count towards a ban of its address? Any page can have its visitor's browser ask
+/// for a dead link or send a form here. So what a browser says comes from elsewhere never counts, not even a link
+/// that was opened: a page can open those too, and a link in a webmail looks the same. Who guesses with a program
+/// sends neither header, and counts.
+pub fn counts(h: &HeaderMap, origin: &str) -> bool {
+    let typed = h.get("sec-fetch-site").is_some_and(|s| s == "none") && !h.contains_key("origin");
+    typed || from_an_app(h, origin)
+}
+
+/// Form tokens: tied to the browser and to the session that saw the form. The key comes
+/// from the sealing key, so an open form is still good after a restart.
 pub struct Tokens([u8; 32]);
 
 impl Tokens {
-    pub fn new() -> anyhow::Result<Self> {
-        let mut k = [0; 32];
-        store::random(&mut k)?;
-        Ok(Tokens(k))
+    pub fn new(seal_key: &[u8]) -> anyhow::Result<Self> {
+        // Never the sealing key itself.
+        let mut m = Hmac::<Sha256>::new_from_slice(seal_key)?;
+        m.update(b"porter: form tokens, 1");
+        Ok(Tokens(m.finalize().into_bytes().into()))
     }
 
     fn mac(&self, browser: &str, session: &str) -> Option<[u8; 32]> {
@@ -174,6 +184,7 @@ pub struct Visit {
     pub known: Option<String>,
     pub session: Option<Session>,
     pub ours: bool,
+    pub counts: bool,
     /// "Firefox, Linux": for the list of devices.
     pub label: String,
 }
@@ -216,20 +227,35 @@ pub struct Sent {
     pub days: String,
     pub until: String,
     pub wait: String,
-    pub one_ok: String,
     pub known_as: String,
-    /// Boxes called `gives:GROUP`.
+    pub how: String,
+    /// Boxes called `gives:GROUP` and `one:GROUP`.
     #[serde(flatten)]
     pub rest: std::collections::HashMap<String, String>,
 }
 
 impl Sent {
+    /// What was ticked, and what was chosen where an app has levels.
     pub fn gives(&self) -> Vec<String> {
-        self.rest
-            .keys()
-            .filter_map(|k| k.strip_prefix("gives:"))
-            .map(String::from)
-            .collect()
+        let levels = self
+            .rest
+            .iter()
+            .filter(|(k, v)| k.starts_with("level:") && !v.is_empty());
+        let mut all = self.boxes("gives:");
+        all.extend(levels.map(|(_, v)| v.clone()));
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// The rows where a password is enough: whatever was ticked, also for what is not given.
+    pub fn eased(&self) -> Vec<String> {
+        self.boxes("one:")
+    }
+
+    fn boxes(&self, called: &str) -> Vec<String> {
+        let all = self.rest.keys().filter_map(|k| k.strip_prefix(called));
+        all.map(String::from).collect()
     }
 }
 
@@ -261,7 +287,7 @@ impl FromRequestParts<Shared> for Visit {
             None => Secret::new()?.expose().to_string(),
         };
         let id = session.as_ref().map_or("", |s| &s.id);
-        let owner = |s: &Session| s.groups.contains(&app.cfg.owner_group);
+        let owner = |s: &Session| s.groups.owns(&app.cfg.owner_group);
         let look = Look {
             origin: app.cfg.origin.clone(),
             lang: lang(h),
@@ -283,6 +309,7 @@ impl FromRequestParts<Shared> for Visit {
             known: cookie(h, KNOWN),
             session,
             ours: from_us(h, &app.cfg.origin),
+            counts: counts(h, &app.cfg.origin),
             label: label(h),
         })
     }
@@ -331,6 +358,15 @@ impl Visit {
 
     pub fn sign_in(&self, rd: &str, name: &str, say: Option<Sorry>) -> Response {
         let (site, rd) = self.wants(rd);
+        // Of our own address only the app behind it says something.
+        let ours = rd
+            .strip_prefix(&self.app.cfg.origin)
+            .is_some_and(|p| p.starts_with('/'));
+        let site = if ours {
+            crate::openid::app_of(&self.app, &rd, self.now)
+        } else {
+            site
+        };
         let status = match say {
             None => StatusCode::OK,
             Some(Sorry::TooMany) => StatusCode::TOO_MANY_REQUESTS,
@@ -412,6 +448,28 @@ mod tests {
     }
 
     #[test]
+    fn only_what_no_page_can_have_done_counts() {
+        let o = "https://auth.example.org";
+        let count = |h: &[(&'static str, &str)]| counts(&headers(h), o);
+        assert!(count(&[]), "a program");
+        assert!(
+            count(&[("sec-fetch-site", "none"), ("sec-fetch-dest", "document")]),
+            "typed"
+        );
+        assert!(count(&[("sec-fetch-site", "same-origin"), ("origin", o)]));
+        for h in [
+            &[("sec-fetch-site", "cross-site"), ("sec-fetch-dest", "image")][..],
+            &[("sec-fetch-site", "cross-site"), ("sec-fetch-dest", "document")],
+            &[("sec-fetch-site", "same-site"), ("sec-fetch-dest", "document")],
+            &[("origin", "https://evil.example")],
+            &[("origin", "null")],
+            &[("sec-fetch-site", "none"), ("origin", "null")],
+        ] {
+            assert!(!count(h), "{h:?}");
+        }
+    }
+
+    #[test]
     fn forms_of_ours() {
         let o = "https://auth.example.org";
         assert!(from_us(&headers(&[("origin", o)]), o));
@@ -427,12 +485,16 @@ mod tests {
         ] {
             assert!(!from_us(&headers(h), o));
         }
-        let t = Tokens::new().unwrap();
+        let t = Tokens::new(&[1; 32]).unwrap();
         let a = t.make("browser", "session");
         assert!(t.good("browser", "session", &a));
         assert!(!t.good("browser", "", &a) && !t.good("other", "session", &a));
         assert!(!t.good("", "", &t.make("", "")), "no cookie, no form");
-        assert!(!Tokens::new().unwrap().good("browser", "session", &a));
+        assert!(
+            Tokens::new(&[1; 32]).unwrap().good("browser", "session", &a),
+            "after a restart"
+        );
+        assert!(!Tokens::new(&[2; 32]).unwrap().good("browser", "session", &a));
     }
 
     #[test]

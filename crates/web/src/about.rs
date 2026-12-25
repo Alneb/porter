@@ -153,7 +153,16 @@ fn qr(width: usize, dark: &[bool]) -> Markup {
 }
 
 /// `sealed`: the secret, for the form to bring back.
-pub fn codes(l: &Look, secret: &str, sealed: &str, code: (usize, &[bool]), had: bool, say: Option<&str>) -> Markup {
+/// `rd`: where they were going, when they were sent here on the way.
+pub fn codes(
+    l: &Look,
+    rd: &str,
+    secret: &str,
+    sealed: &str,
+    code: (usize, &[bool]),
+    had: bool,
+    say: Option<&str>,
+) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     let title = t("Codes from an app", "Códigos de una app");
     let parts: Vec<String> = secret
@@ -171,7 +180,7 @@ pub fn codes(l: &Look, secret: &str, sealed: &str, code: (usize, &[bool]), had: 
             (bad(say))
             (qr(code.0, code.1))
             p.muted { (t("Or type it in:", "O escríbelo:")) " " span.mono { (parts.join(" ")) } }
-            form method="post" action="/codes" { (hidden(l, "")) input type="hidden" name="prompt" value=(sealed);
+            form method="post" action="/codes" { (hidden(l, rd)) input type="hidden" name="prompt" value=(sealed);
                 label.field { (t("The code it shows now", "El código que muestra ahora"))
                     input.code name="code" inputmode="numeric" maxlength="7" autocomplete="one-time-code" required; }
                 button.btn.main.full { (t("Turn on", "Activar")) } }

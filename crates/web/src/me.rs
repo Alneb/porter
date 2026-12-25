@@ -131,8 +131,8 @@ pub fn leave(l: &Look) -> Markup {
         title,
         html! {
             h1 { (title) }
-            p.lead { (t("You are signed out everywhere, and what is known about you here is deleted: email, details, password, keys. Whoever invited you is told, so they can delete what you have inside the apps. This cannot be undone.",
-                "Se cierra tu sesión en todas partes y se borra lo que se sabe de ti aquí: correo, datos, contraseña, llaves. Se avisa a quien te invitó, para que borre lo que tengas dentro de las apps. No se puede deshacer.")) }
+            p.lead { (t("You are signed out everywhere, and what is known about you here is deleted: email, details, password, keys. What you have inside the apps is locked, and whoever invited you is told and can delete it. This cannot be undone.",
+                "Se cierra tu sesión en todas partes y se borra lo que se sabe de ti aquí: correo, datos, contraseña, llaves. Lo que tengas dentro de las apps se bloquea, y se avisa a quien te invitó, que puede borrarlo. No se puede deshacer.")) }
             form method="post" action="/leave" { (hidden(l, "")) button.btn.main.bad.full { (t("Delete it for good", "Borrarla para siempre")) } }
             div.end-links { a href="/me" { (t("Back", "Volver")) } }
         },

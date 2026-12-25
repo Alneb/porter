@@ -15,6 +15,7 @@ use people::Person;
 pub use request::{Bad, Prompt, Request, once, verifier_fits};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use store::groups::Groups;
 use store::{Kind, OptionalExtension, Secret, Transaction, note, params};
 use subtle::ConstantTimeEq;
 
@@ -68,14 +69,10 @@ pub struct Client {
 }
 
 impl Client {
-    /// `Some(true)`: with both factors. `eased`: the groups for which one is enough all the same.
-    pub fn may(&self, groups: &[String], eased: &[String]) -> Option<bool> {
-        let theirs = || self.opens.iter().filter(|o| groups.contains(&o.group));
-        // What opens it anyway decides: those groups never make anything easier than it was.
-        match theirs().find(|o| !eased.contains(&o.group)) {
-            Some(o) => Some(o.both),
-            None => theirs().next().map(|_| false),
-        }
+    /// `Some(true)`: with both factors.
+    pub fn may(&self, groups: &Groups) -> Option<bool> {
+        let opens: Vec<_> = self.opens.iter().map(|o| (&o.group[..], o.both)).collect();
+        groups.may(&opens)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -176,7 +173,7 @@ pub fn end(t: &Transaction, grant: &str) -> Result<()> {
 fn still(t: &Transaction, c: &Client, g: &Grant, now: i64) -> Result<Option<Person>> {
     let p = people::get(t, &g.person)?;
     let p = p.filter(|p| p.active(now));
-    Ok(p.filter(|p| c.may(&p.groups, &p.eased).is_some_and(|both| g.both || !both)))
+    Ok(p.filter(|p| c.may(&p.groups).is_some_and(|both| g.both || !both)))
 }
 
 /// `Err`: the word the app gets. It never says which part was wrong.
@@ -367,7 +364,7 @@ fn about(p: &Person, scopes: &str) -> Value {
                     v["address"] = json!({"formatted": a});
                 }
             }
-            "groups" => v["groups"] = json!(p.groups),
+            "groups" => v["groups"] = json!(p.groups.told_to_apps()),
             _ => {}
         }
     }
@@ -500,22 +497,6 @@ mod tests {
     }
 
     #[test]
-    fn a_tick_eases_only_what_it_opens() {
-        let mut c = client();
-        let opens = |group: &str, both| Opens {
-            group: group.into(),
-            both,
-        };
-        c.opens = vec![opens("user", true), opens("photos", true), opens("family", false)];
-        let g = |all: &[&str]| all.iter().map(|g| g.to_string()).collect::<Vec<_>>();
-        let may = |groups: &[&str], eased: &[&str]| c.may(&g(groups), &g(eased));
-        assert_eq!(may(&["photos"], &[]), Some(true));
-        assert_eq!(may(&["photos"], &["photos"]), Some(false));
-        assert_eq!(may(&["photos", "user"], &["photos"]), Some(true));
-        assert_eq!(may(&["films"], &["films"]), None);
-    }
-
-    #[test]
     fn each_app_in_its_own_way() {
         let mut open = client();
         (open.id, open.auth, open.secret_hash) = ("open".into(), Auth::None, None);
@@ -552,7 +533,7 @@ mod tests {
             let key = Key::read(include_str!("../tests/only-for-tests.pem"))?;
             let i = Issuer { key: &key, url: URL };
             let (c, clients) = (client(), [client()]);
-            t.execute_batch("INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0); INSERT INTO groups (person, name) VALUES ('a', 'user')")?;
+            t.execute_batch("INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0); INSERT INTO groups (person, name, listed) VALUES ('a', 'user', 1)")?;
             let both = Proved { at: 5, both: true };
             let new = |now| grant(t, &request(), "a", &both, "", now).map(|c| c.expose().to_string());
             let left = || t.query_row("SELECT count(*) FROM grants", [], |r| r.get::<_, i64>(0));
@@ -601,7 +582,7 @@ mod tests {
             t.execute("DELETE FROM groups", [])?;
             assert!(userinfo(t, &clients, got["access_token"].as_str().unwrap(), 2)?.is_none());
             assert_eq!(token(t, &i, &c, &renew(&got), 2)?, NO, "not in the group any more");
-            t.execute("INSERT INTO groups (person, name) VALUES ('a', 'user')", [])?;
+            t.execute("INSERT INTO groups (person, name, listed) VALUES ('a', 'user', 1)", [])?;
             let one = grant(t, &request(), "a", &Proved { at: 0, both: false }, "", 0)?;
             assert_eq!(token(t, &i, &c, &with_code(one.expose(), VERIFIER), 1)?, NO, "this app wants both factors");
             Ok(())
@@ -617,7 +598,7 @@ mod tests {
             let key = Key::read(include_str!("../tests/only-for-tests.pem"))?;
             let mut c = client();
             c.audience = vec!["mail-web".into(), "https://mail.example.org".into()];
-            t.execute_batch("INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0); INSERT INTO groups (person, name) VALUES ('a', 'user')")?;
+            t.execute_batch("INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0); INSERT INTO groups (person, name, listed) VALUES ('a', 'user', 1)")?;
             let code = grant(t, &request(), "a", &Proved { at: 0, both: true }, "", 0)?;
             let got = token(t, &Issuer { key: &key, url: URL }, &c, &with_code(code.expose(), VERIFIER), 1)?.unwrap();
             let access = got["access_token"].as_str().unwrap();

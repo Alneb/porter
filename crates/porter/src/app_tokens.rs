@@ -219,8 +219,8 @@ pub async fn verify(State(a): State<Shared>, ConnectInfo(p): Peer, h: HeaderMap)
             return no(StatusCode::FORBIDDEN, why);
         }
         let ask = Ask {
-            user: Some(&person.name),
-            groups: &person.groups,
+            user: Some(a.called(&person.name, person.configured)),
+            groups: person.groups.that_open(),
             host: &host,
             path_query: &clean,
             method,

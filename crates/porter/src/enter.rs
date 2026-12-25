@@ -178,7 +178,7 @@ pub async fn by_password(
             note(t, now, &person.id, Kind::SignIn, "signed in with a password", &place)?;
         } else {
             let what = "signed in with a password in a new browser";
-            let owner = people::get(t, &person.id)?.is_some_and(|p| p.groups.contains(&act.app.cfg.owner_group));
+            let owner = people::get(t, &person.id)?.is_some_and(|p| p.groups.owns(&act.app.cfg.owner_group));
             let say = if owner { ring } else { note };
             say(t, now, &person.id, Kind::SignIn, what, &place)?;
             act.warn(t, &person.id, Event::NewDevice)?;

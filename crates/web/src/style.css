@@ -114,7 +114,26 @@ p.about + fieldset, p.about + ul.rows { margin-top: .5rem; }
 fieldset { border: 0; margin: 0 0 1.25rem; padding: 0; min-width: 0; }
 legend { padding: 0; margin-bottom: .25rem; font-size: var(--sm); font-weight: 600; }
 .pick { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .75rem; align-items: start; padding: .5rem; border-bottom: 1px solid var(--line); cursor: pointer; }
-.pick:first-of-type { border-top: 1px solid var(--line); }
+/* What somebody may open: the app on the left, what can be given there on the right */
+.apps { border-top: 1px solid var(--line); margin-bottom: 1.25rem; }
+.app { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 0 1rem; padding: .5rem; border-bottom: 1px solid var(--line); }
+.app .name { padding: .25rem 0; font-size: var(--sm); font-weight: 600; overflow-wrap: anywhere; }
+.app .pick { border: 0; padding: .25rem 0; font-size: var(--sm); }
+.app .pick input, .enough input { margin: .1rem 0 0; }
+.app .pick:hover { background: none; }
+.fact { margin: 0; padding: .25rem 0; font-size: var(--sm); color: var(--muted); }
+.enough { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .75rem; margin-top: .25rem; padding: .375rem 0 .25rem; border-top: 1px solid var(--line); font-size: var(--sm); cursor: pointer; }
+.enough input { width: 1.125rem; height: 1.125rem; accent-color: var(--accent); }
+/* It matters only once something is chosen. A browser that does not know :has shows it always. */
+.app:not(:has(.pick:not(.none) input:checked, input[type=hidden])) .enough { display: none; }
+.enough.own { border: 0; margin: 0 0 .25rem 1.875rem; padding: .125rem 0; }
+.pick:not(:has(input:checked)) + .enough.own, .pick[hidden] + .enough.own { display: none; }
+.app [hidden] { display: none; }
+h2.part { font-size: var(--sm); font-weight: 700; margin: 0 0 .375rem; }
+p.about + .apps { margin-top: .5rem; }
+@media (max-width: 40rem) { .app { grid-template-columns: minmax(0, 1fr); } }
+ul.opens { list-style: none; margin: 0; padding: 0; font-size: var(--sm); color: var(--muted); }
+:not(.set) > .pick:first-of-type { border-top: 1px solid var(--line); }
 .pick:hover { background: var(--hover); }
 .pick input { width: 1.125rem; height: 1.125rem; margin: .2rem 0 0; accent-color: var(--accent); }
 .pick small { display: block; }
@@ -135,6 +154,11 @@ legend { padding: 0; margin-bottom: .25rem; font-size: var(--sm); font-weight: 6
 
 /* A message: a line at its side, no box */
 .say { border-left: 3px solid var(--fg); padding: .125rem 0 .125rem .75rem; margin: 0 0 1.5rem; }
+/* Removing somebody: the name is asked for only where it is needed. Without :has, always. */
+.removing:has(.pick:not(.delete) input:checked) .typed { display: none; }
+.removing p.about { margin-bottom: 1rem; }
+p.warn { border-left: 3px solid var(--error); padding-left: .75rem; }
+details.removed { margin-top: 2rem; }
 .say.bad { border-color: var(--error); }
 .say p { margin: 0; }
 

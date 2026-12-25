@@ -26,6 +26,14 @@ pub fn home(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// What one guesser can have: a provider hands out a whole IPv6 /48, and an IPv4 /24 is one neighbourhood.
+pub fn block(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4((u32::from(v4) & !0xff).into()),
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) >> 80 << 80).into()),
+    }
+}
+
 pub fn contains(nets: &[IpNet], ip: IpAddr) -> bool {
     nets.iter().any(|n| n.contains(&ip))
 }

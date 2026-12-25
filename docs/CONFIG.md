@@ -1,7 +1,8 @@
 # Setting it up
 
 [`examples/porter.json`](../examples/porter.json) has every setting. What porter does not know, it refuses to start with;
-`porter check FILE` says so without starting, and reads the files it names. Meanings are in `crates/porter/src/config.rs`.
+`porter check FILE` says so without starting, and reads the files it names. It does not open the database, so it cannot see that a name
+in `people` is taken by somebody who was invited or removed: `serve` then leaves that person out, writes an error and tells the owner. Meanings are in `crates/porter/src/config.rs`.
 
 - `proxies`: only nginx. It must overwrite `X-Real-IP`; porter believes nothing else about an address.
 - `seal_key_file`: 32 random bytes as hex (`openssl rand -hex 32`). Keep it out of the database's backup.
@@ -14,6 +15,19 @@
 - `people`: accounts that must exist, like Authelia's users file. Their groups follow it at every start. The email and the password
   (`password_hash_file`, argon2id) are the first ones only: people change their own. Without a hash, `porter password FILE NAME`
   prints a link to choose one. Whoever is taken out of the list is paused, not deleted. Everybody else comes with an invite.
+- `includes`: `{"user": ["films", "music"]}`: whoever is in "user" is in the other two as well, and in what those include. Rules, `opens` and
+  porter's helpers count all of them. porter refuses to start with a loop, or with a group in `gives` that leads to the owner's.
+- `gives`: the groups the owner can tick for somebody. `name` is what the pages call it. With `app`, all of one app are shown together
+  and `name` says only what sets them apart: `{"group": "music-guest", "app": "Music", "name": "as a guest"}`. If each of an app's groups includes
+  the one below, they are levels, and one of them is chosen.
+  An app is told every group somebody is in, by a claim or by `Remote-Groups`, except those below another of theirs with the same `app`:
+  it hears "music", and not "music-guest" too.
+- `"password_enough": true` in an entry of `gives`: when the owner ticks it, "A password is enough" is ticked already, and can be
+  unticked. Nothing changes for who has the group, or gets it through another one. Not for a group that includes others.
+- A tick stays stored when its group leaves `gives`: it opens nothing meanwhile, porter names it at every start, and it counts again
+  when the group is back. A group that gets another name has to be ticked anew. What people have from `people` follows the file, and so
+  does everything that comes with another group.
+- The owner is who has `owner_group` in `people`. A group that includes it does not make one.
 - `kept_names`: names an invited person cannot take. Names in `rules` are kept too.
 - `rules`: as Authelia's `access_control`. The first that fits counts.
 - `openid.key_file`: `openssl genrsa -traditional 3072`.
@@ -22,6 +36,7 @@
   `logout`: the app's address for [back-channel logout](https://openid.net/specs/openid-connect-backchannel-1_0.html), if it has one: "Sign out
   everywhere" then ends its session too. `http://` only inside your own network.
 - `inside`: for `porter jellyfin` only, about people in `groups`. nginx must have no way to it.
+- `helpers`: programs of your own that end removed people in other apps, each with its key and the apps it answers for (below).
 
 nginx asks before every request to a site:
 
@@ -73,6 +88,35 @@ location @token {
 ```
 
 `GET /health` answers `ok`; `porter health http://127.0.0.1:8090/health` asks it from inside a container that has no other tools.
+
+## Removed people, and their accounts in the apps
+
+Removing somebody asks what happens to what they have in the apps: *archive* (locked, everything kept) or *delete*. Somebody who deletes their
+own account is archived; the owner can turn that into deleted later, under Removed on the People page. `porter jellyfin` does it for
+Jellyfin. For another app, a program of yours asks porter every minute or so, at `inside.listen`:
+
+```json
+"helpers": [{ "key_file": "/run/secrets/music.key", "apps": ["Music"] }]
+```
+
+`GET /inside/gone` with the header `X-Porter-Key` answers with everybody removed for whom one of its apps is still open:
+
+```json
+[{ "id": "...", "name": "ana", "known_as": null, "groups": ["music"], "how": "archive", "at": 1700000000, "apps": ["Music"] }]
+```
+
+Only apps they could open at some time are listed: `apps` must be spelled like the `app` of an entry in `gives`, or like its `name` where it has
+no `app`; porter remembers every group somebody ever had, with all it included. An app without such an entry is never asked, and each start warns of it.
+`id` is what apps get as `sub`: go by that, never by the name: an account of the same name may be somebody else's. `groups` is all they were in. Then, for each app,
+`POST /inside/gone`:
+
+```json
+{ "app": "Music", "name": "ana", "how": "archive", "done": true, "note": "their playlists are kept" }
+```
+
+or `"done": false` with an `"error"`. The owner sees both, up to 200 characters. They stay on the list until `done`. The answer is `false` when
+the owner wants something else by now, or never asked for that app: ask again. An app where they had nothing is done too. Such a key is good for nothing but this, and only for
+its own apps. People removed by a porter that did not have this yet are not on the list.
 
 ## What it writes
 

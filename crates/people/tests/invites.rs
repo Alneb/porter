@@ -13,7 +13,7 @@ const OWNER: By = By {
 
 fn new<'a>(email: Option<&'a str>, places: u32, groups: &'a [String]) -> New<'a> {
     New {
-        one_ok: false,
+        eased: &[],
         known_as: None,
         label: "films",
         email,
@@ -46,7 +46,11 @@ fn try_it<T>(t: &Transaction, f: impl FnOnce() -> anyhow::Result<T>) -> anyhow::
 }
 
 async fn with(f: impl FnOnce(&Transaction) -> anyhow::Result<()> + Send + 'static) {
-    Store::memory().unwrap().change(f).await.unwrap();
+    let work = |t: &Transaction| {
+        t.execute("INSERT INTO gives (name) VALUES ('films')", [])?;
+        f(t)
+    };
+    Store::memory().unwrap().change(work).await.unwrap();
 }
 
 fn form<'a>(name: &'a str, email: Option<&'a str>) -> invite::Form<'a> {
@@ -72,7 +76,8 @@ async fn sent_by_mail_the_address_is_theirs() {
         assert_eq!(came.confirm.as_deref(), Some("pau@example.net"), "never the typed one");
         let p = get(t, &came.id)?.unwrap();
         assert_eq!((p.email.as_deref(), p.email_ok), (Some("pau@example.net"), false));
-        assert_eq!((p.state, p.groups), (State::Active, g));
+        assert_eq!(p.state, State::Active);
+        assert!(p.groups.is_given("films") && p.groups.eased().is_empty());
         assert!(for_reset(t, "PAU@example.net")?.is_none(), "it may have been passed on");
         let mail = make(t, Purpose::ConfirmEmail, &came.id, "pau@example.net", 50)?;
         confirm_email(t, mail.expose(), "", 2)?;
