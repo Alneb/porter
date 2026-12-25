@@ -131,12 +131,15 @@ pub fn classify(method: &str, path: &str) -> Access {
         return Access::Open;
     }
     let first = segs.first().map_or("", String::as_str);
-    // The web client is static files; only its plugin settings pages are routes.
+    // The web client is static files, with plain names; only its plugin settings pages are routes. A letter that
+    // merely looks like one of theirs must not hide them.
     let static_file = matches!(method, "GET" | "HEAD")
         && match first {
             "" => true,
             "favicon.ico" | "robots.txt" => segs.len() == 1,
-            "web" => !segs.get(1).is_some_and(|s| s.starts_with("configurationpage")),
+            "web" => !segs
+                .get(1)
+                .is_some_and(|s| !s.is_ascii() || s.starts_with("configurationpage")),
             _ => false,
         };
     if static_file {
@@ -185,6 +188,7 @@ mod tests {
             ("GET", "/web/index.html", Open),
             ("GET", "/web/ConfigurationPages", Admin),
             ("GET", "/web/configurationpage", Admin),
+            ("GET", "/web/conf%C4%B1gurationpage", User),
             ("POST", "/web/index.html", User),
             ("GET", "/System/Info/Public", Refused),
             ("get", "/System/Info/Public", User), // methods are case-sensitive

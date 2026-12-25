@@ -13,7 +13,6 @@ anyhow.workspace = true
 argon2.workspace = true
 hex.workspace = true
 hmac.workspace = true
-serde_cbor_2.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
 store.workspace = true
@@ -22,7 +21,6 @@ tokio.workspace = true
 url.workspace = true
 uuid.workspace = true
 webauthn-rs.workspace = true
-webauthn-rs-core.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]

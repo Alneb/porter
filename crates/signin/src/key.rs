@@ -256,7 +256,7 @@ impl Keys {
 
 /// Who a key made here says it is for: the person's id, which is 16 random bytes already.
 fn handle(person: &str) -> Result<Uuid> {
-    // With or without dashes: those from Authelia have them.
+    // With or without dashes: those of people brought over have them.
     Uuid::parse_str(person).context("a person's id")
 }
 
@@ -294,60 +294,6 @@ pub fn add(t: &Transaction, person: &str, name: &str, key: &Passkey, now: i64) -
             serde_json::to_string(key)?,
             name,
             now
-        ],
-    )
-    .context("saving a key")?;
-    Ok(())
-}
-
-/// A key made at another program for the same address, as that one kept it.
-pub struct Carried<'a> {
-    pub cred_id: Vec<u8>,
-    /// COSE, as the key gave it.
-    pub public: &'a [u8],
-    pub counter: u32,
-    pub verified: bool,
-    pub may_be_copied: bool,
-    pub is_copied: bool,
-    /// Who the key says it is for: what the other program called them.
-    pub handle: Vec<u8>,
-    pub name: &'a str,
-    pub created: i64,
-    pub used: Option<i64>,
-}
-
-pub fn carry(t: &Transaction, person: &str, k: &Carried) -> Result<()> {
-    use webauthn_rs_core::proto::{AttestationFormat, COSEKey, Credential, ParsedAttestation, UserVerificationPolicy};
-    let public: serde_cbor_2::Value = serde_cbor_2::from_slice(k.public).context("its public key")?;
-    let cred = Credential {
-        cred_id: k.cred_id.clone(),
-        cred: COSEKey::try_from(&public).map_err(|e| anyhow!("its public key: {e}"))?,
-        counter: k.counter,
-        transports: None,
-        user_verified: k.verified,
-        backup_eligible: k.may_be_copied,
-        backup_state: k.is_copied,
-        // Alone, it is asked to check who is there all the same (`answer_alone`).
-        registration_policy: UserVerificationPolicy::Discouraged_DO_NOT_USE,
-        extensions: Default::default(),
-        attestation: ParsedAttestation::default(),
-        attestation_format: AttestationFormat::None,
-    };
-    let cred = json!({"cred": cred}).to_string();
-    // Reads back as the library's own.
-    let _: Passkey = serde_json::from_str(&cred)?;
-    t.execute(
-        "INSERT INTO keys (id, cred_id, person, handle, cred, name, created, used)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            store::new_id()?,
-            k.cred_id,
-            person,
-            k.handle,
-            cred,
-            k.name,
-            k.created,
-            k.used
         ],
     )
     .context("saving a key")?;
@@ -595,52 +541,34 @@ pub(crate) mod tests {
         assert!(k.answer_second(&ask.id, "b", &ana, &elsewhere, 3).is_err());
     }
 
-    /// Made at Authelia, kept as it keeps them, and used here: alone and after a password.
+    /// Brought over from another program for the same address: made without checking who is there, and naming
+    /// people its own way.
     #[tokio::test]
     async fn a_key_from_elsewhere() {
-        let ((s, ana), k, mut soft) = (with_ana().await, keys(), Soft::new(9));
-        let point = soft.key.verifying_key().to_encoded_point(false);
-        let mut public = b"\xa5\x01\x02\x03\x26\x20\x01\x21\x58\x20".to_vec();
-        public.extend(point.x().unwrap());
-        public.extend(b"\x22\x58\x20");
-        public.extend(point.y().unwrap());
-        // Authelia's names for people are 64 letters.
+        let (s, ana, k, mut soft) = with_key().await;
         soft.handle = vec![b'x'; 64];
-        soft.counter = 7;
-        let (id, handle, who) = (soft.id.clone(), soft.handle.clone(), ana.clone());
-        let put = move |t: &Transaction| {
-            let key = Carried {
-                cred_id: id,
-                public: &public,
-                counter: 7,
-                verified: false,
-                may_be_copied: false,
-                is_copied: false,
-                handle,
-                name: "YubiKey",
-                created: 1,
-                used: None,
-            };
-            carry(t, &who, &key)?;
+        let (handle, who) = (soft.handle.clone(), ana.clone());
+        let old = move |t: &Transaction| {
+            t.execute(
+                "UPDATE keys SET handle = ?1, cred = json_set(cred, '$.cred.registration_policy', 'discouraged')",
+                [handle],
+            )?;
             of(t, &who)
         };
-        let have = s.change(put).await.unwrap();
+        let have = s.change(old).await.unwrap();
         let ask = k.ask_alone("b", 1).unwrap();
-        let answer = soft.sign(&ask);
-        let (person, a) = alone(&s, &k, &ask, &answer).await.unwrap();
+        let (person, a) = alone(&s, &k, &ask, &soft.sign(&ask)).await.unwrap();
         assert!(person == ana && a.verified);
         soft.verifies = false;
         let ask = k.ask_alone("b", 1).unwrap();
-        let answer = soft.sign(&ask);
+        let touched = soft.sign(&ask);
         assert!(
-            alone(&s, &k, &ask, &answer).await.is_err(),
+            alone(&s, &k, &ask, &touched).await.is_err(),
             "alone, a touch is not enough"
         );
         let ask = k.ask_second("b", &ana, &have, 2).unwrap();
-        let answer = soft.sign(&ask);
-        let a = k.answer_second(&ask.id, "b", &ana, &answer, 3).unwrap();
-        let who = ana.clone();
-        assert!(s.change(move |t| used(t, &who, &a, 3)).await.unwrap());
+        let a = k.answer_second(&ask.id, "b", &ana, &soft.sign(&ask), 3).unwrap();
+        assert!(s.change(move |t| used(t, &ana, &a, 3)).await.unwrap());
     }
 
     #[tokio::test]

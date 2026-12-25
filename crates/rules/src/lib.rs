@@ -235,7 +235,6 @@ impl Rules {
         hit.map_or((self.default, false), |r| (r.policy, !r.subjects.is_empty()))
     }
 
-    /// What to do with a request by somebody who has proved this much.
     /// People the rules name one by one.
     pub fn names(&self, name: &str) -> bool {
         let all = self.rules.iter().flat_map(|r| r.subjects.iter().flatten());
@@ -243,6 +242,7 @@ impl Rules {
         all.any(|u| u.eq_ignore_ascii_case(name))
     }
 
+    /// What to do with a request by somebody who has proved this much.
     pub fn answer(&self, a: &Ask, proof: Proof) -> Answer {
         let (policy, names_somebody) = self.policy(a);
         // Whoever gives no name has proved nothing, whatever the caller says.

@@ -215,12 +215,12 @@ enum Given {
     Key(key::Answer, String),
 }
 
-/// Where apps send people.
-/// The standard allows both.
+/// The same with a form: the standard allows both.
 pub async fn authorization_form(v: Visit, q: String) -> Answered {
     authorization(v, RawQuery(Some(q))).await
 }
 
+/// Where apps send people.
 pub async fn authorization(v: Visit, RawQuery(q): RawQuery) -> Answered {
     let v = v.at("/");
     let a = &v.app;

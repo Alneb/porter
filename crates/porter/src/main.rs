@@ -10,14 +10,12 @@ mod answer;
 mod api;
 mod app;
 mod app_tokens;
-mod compare;
 mod config;
 mod door;
 #[cfg(test)]
 mod e2e;
 mod enter;
 mod goodbye;
-mod import;
 mod inside;
 mod letters;
 mod links;
@@ -54,14 +52,6 @@ async fn main() -> Result<()> {
             print!("{}", jellyfin::report::run(std::io::stdin().lock())?);
             Ok(())
         }
-        ["compare", rules, people] => {
-            let read = |f: &str| std::fs::read_to_string(f).with_context(|| format!("reading {f}"));
-            print!(
-                "{}",
-                compare::run(&read(rules)?, &read(people)?, std::io::stdin().lock())?
-            );
-            Ok(())
-        }
         [what @ ("recover" | "password"), file, name] => {
             let app = app::App::open(config::Config::read(Path::new(file))?)?;
             app.follow().await?;
@@ -72,13 +62,9 @@ async fn main() -> Result<()> {
             println!("{}", links::print(&app, name, purpose).await?);
             Ok(())
         }
-        ["import-try", file, ref from @ ..] => import(Path::new(file), from, true).await,
-        ["import", file, ref from @ ..] => import(Path::new(file), from, false).await,
         _ => bail!(
             "usage: porter serve|check CONFIG, porter health URL, porter jellyfin|jellyfin-check FILE, porter jellyfin-report < LOG, \
-             porter compare RULES PEOPLE < LOG, \
-             porter password|recover CONFIG NAME, \
-             porter import-try|import CONFIG AUTHELIA_DB USERS_YML STORAGE_KEY_FILE [LATCHKEY_TOKENS [LATCHKEY_SWITCHING]]"
+             porter password|recover CONFIG NAME"
         ),
     }
 }
@@ -91,34 +77,6 @@ fn check(file: &Path) -> Result<()> {
         mail::smtp(m)?;
     }
     app::App::in_memory(cfg).map(drop)
-}
-
-/// `only_try`: into a database in memory, to see what it would say.
-async fn import(file: &Path, from: &[&str], only_try: bool) -> Result<()> {
-    let [db, users, key, ref more @ ..] = *from else {
-        bail!("which database, users file and storage key?");
-    };
-    let (tokens, switching) = match *more {
-        [] => (None, None),
-        [tokens] => (Some(Path::new(tokens)), None),
-        [tokens, switching] => (Some(Path::new(tokens)), Some(Path::new(switching))),
-        _ => bail!("too many files"),
-    };
-    let from = import::From::open(Path::new(db), Path::new(users), Path::new(key), tokens, switching)?;
-    let cfg = config::Config::read(file)?;
-    let app = if only_try {
-        app::App::in_memory(cfg)?
-    } else {
-        app::App::open(cfg)?
-    };
-    let (inner, now) = (app.clone(), app::now());
-    let host = app.cfg.origin.trim_start_matches("https://").to_string();
-    let work = move |t: &store::Transaction| from.bring(t, &inner.seal, &host, now);
-    let said = app.store.change(work).await?;
-    for line in said {
-        println!("{line}");
-    }
-    Ok(())
 }
 
 async fn serve(file: &Path) -> Result<()> {
