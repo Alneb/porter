@@ -281,13 +281,32 @@ async fn from_invite_to_removal() {
     assert_eq!(eva.see(&reset).await.status, 404);
     assert_eq!(eva.sign_in("eva", "another long one", "").await.to, "/me");
 
-    // Members and oneself are not removed here.
+    // Oneself is not removed here, nor whoever the configuration names; whoever it named before is.
+    p.sql("UPDATE people SET listed = 1 WHERE id = 'a1'").await;
+    assert!(!o.see("/people/one?id=a1").await.body.contains("/people/remove"));
     o.send("/people/invite", "/people/remove", &[("id", "a1")]).await;
     o.send("/people/invite", "/people/pause", &[("id", "c3")]).await;
     o.send("/people/invite", "/people/remove", &[("id", &id)]).await;
     assert_eq!(eva.sign_in("eva", "another long one", "").await.status, 403);
     assert_eq!(p.browser(AWAY).sign_in("ana", "right password", "").await.to, "/me");
     assert_eq!(o.see("/people").await.status, 200);
+    assert!(
+        crate::owner::remove_here(&p.app, "ana", people::gone::How::Delete)
+            .await
+            .is_err()
+    );
+    p.sql("UPDATE people SET listed = 2, state = 'paused' WHERE id = 'a1'")
+        .await;
+    assert!(o.see("/people/one?id=a1").await.body.contains("/people/remove?id=a1"));
+    assert!(
+        crate::owner::remove_here(&p.app, "nobody", people::gone::How::Delete)
+            .await
+            .is_err()
+    );
+    crate::owner::remove_here(&p.app, "ana", people::gone::How::Delete)
+        .await
+        .unwrap();
+    assert!(!o.see("/people").await.body.contains("one?id=a1"));
     let log = o.see("/people/log").await.body;
     assert!(
         log.contains("made an account") && !log.contains(&code),

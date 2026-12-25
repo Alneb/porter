@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::extract::{Form, FromRequestParts, Query};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
@@ -133,6 +133,7 @@ fn shown(a: &App, t: &Transaction, p: people::Person, now: i64) -> Result<pages:
         known_as: p.known_as,
         sessions: session::of(t, &p.id, now)?.len(),
         guest,
+        may_go: !p.configured,
         owner: p.groups.owns(&a.cfg.owner_group),
         id: p.id,
         name: p.name,
@@ -426,7 +427,7 @@ pub async fn one(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
 pub async fn sure(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
     let v = v.at("/people");
     match person(&v, &q.id).await? {
-        Some((p, _)) if p.guest => v.ok(pages::sure(&v.look, &removing(&v, p).await?, None)),
+        Some((p, _)) if p.may_go => v.ok(pages::sure(&v.look, &removing(&v, p).await?, None)),
         _ => Ok(to("/people")),
     }
 }
@@ -480,6 +481,27 @@ pub fn is_guest(t: &Transaction, id: &str) -> Result<()> {
     if n == 1 { Ok(()) } else { Err(No::Person.into()) }
 }
 
+/// Whoever the configuration still names would only be left out of it, with an error at every start.
+fn may_go(t: &Transaction, id: &str) -> Result<()> {
+    match people::get(t, id)? {
+        Some(p) if !p.configured => Ok(()),
+        _ => Err(No::Person.into()),
+    }
+}
+
+/// `porter remove`, on the server.
+pub async fn remove_here(app: &App, name: &str, how: How) -> Result<()> {
+    let (name, now) = (name.to_string(), crate::app::now());
+    let work = move |t: &Transaction| {
+        let all = people::all(t)?;
+        let p = all.iter().find(|p| p.name == name && p.state != State::Removed);
+        let id = &p.context("nobody of this name")?.id;
+        may_go(t, id).context("still in the configuration: take them out there first")?;
+        people::remove(t, By { id: "", place: "" }, id, how, now)
+    };
+    app.store.change(work).await
+}
+
 fn page_of(f: &Sent) -> String {
     format!("/people/one?id={}", web::encode(&f.id))
 }
@@ -500,7 +522,7 @@ pub async fn remove(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
     let v = v.at(format!("/people/remove?id={}", web::encode(&f.id)));
     let how = if f.how == "delete" { How::Delete } else { How::Archive };
     if how == How::Delete {
-        let Some((p, _)) = person(&v, &f.id).await?.filter(|(p, _)| p.guest) else {
+        let Some((p, _)) = person(&v, &f.id).await?.filter(|(p, _)| p.may_go) else {
             return Ok(to("/people"));
         };
         if f.name.trim() != p.name {
@@ -509,7 +531,7 @@ pub async fn remove(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         }
     }
     let work = move |t: &Transaction, by: By, id: &str, now| {
-        is_guest(t, id)?;
+        may_go(t, id)?;
         people::remove(t, by, id, how, now)
     };
     button(&v, &f, "/people", work).await

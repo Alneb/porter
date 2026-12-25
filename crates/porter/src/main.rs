@@ -30,6 +30,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use people::gone::How;
 use signin::link::Purpose;
 
 #[tokio::main]
@@ -62,9 +63,15 @@ async fn main() -> Result<()> {
             println!("{}", links::print(&app, name, purpose).await?);
             Ok(())
         }
+        ["remove", file, name, how @ ("archive" | "delete")] => {
+            let app = app::App::open(config::Config::read(Path::new(file))?)?;
+            app.follow().await?;
+            let how = if how == "delete" { How::Delete } else { How::Archive };
+            owner::remove_here(&app, name, how).await
+        }
         _ => bail!(
             "usage: porter serve|check CONFIG, porter health URL, porter jellyfin|jellyfin-check FILE, porter jellyfin-report < LOG, \
-             porter password|recover CONFIG NAME\n\
+             porter password|recover CONFIG NAME, porter remove CONFIG NAME archive|delete\n\
              check does not open the database: it cannot see that a name in `people` is taken by somebody who was \
              invited or removed. serve leaves such a person out, writes an error and tells the owner."
         ),

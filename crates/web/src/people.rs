@@ -25,6 +25,8 @@ pub struct Person {
     pub sessions: usize,
     /// Asked for by the pages, not by the configuration: may be changed here.
     pub guest: bool,
+    /// Not in the configuration (any more): may be removed here.
+    pub may_go: bool,
     /// One of those who manage the others.
     pub owner: bool,
 }
@@ -246,7 +248,8 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite], gone: &[Gone]) -> Mark
             p.act { a.btn.main href="/people/invite" { (t("Invite someone", "Invitar a alguien")) } " "
                 a.link href="/people/log" { (t("What happened lately", "Qué ha pasado últimamente")) } }
             (part(t("Waiting", "En espera"), of(|p| p.state == "waiting")))
-            (part(t("Friends", "Amigos"), of(|p| p.guest && p.state != "waiting")))
+            (part(t("Members", "Miembros"), of(|p| !p.guest && p.state != "waiting")))
+            (part(t("Guests", "Invitados"), of(|p| p.guest && p.state != "waiting")))
             @if !invites.is_empty() { section { h2 { (t("Open invites", "Invitaciones abiertas")) " " small { (invites.len()) } } ul.rows {
                 @for i in invites { li {
                     div.what { strong { (i.label) } (facts(l, false, &i.given, &i.eased, html! {})) span {
@@ -257,7 +260,6 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite], gone: &[Gone]) -> Mark
                         (act(l, "/people/invite/close", &i.id, t("Close", "Cerrar"), "link bad")) }
                 } }
             } } }
-            (part(t("Members", "Miembros"), of(|p| !p.guest && p.state != "waiting")))
             (removed(l, gone))
         },
     )
@@ -332,7 +334,7 @@ pub fn one(l: &Look, p: &Person, o: &Offer, until: &str, say: Option<&str>) -> M
                     (line(t("Pause", "Poner en pausa"), html! { (t("Ends every session now. Nothing is deleted.", "Cierra ya todas las sesiones. No se borra nada.")) },
                         act(l, "/people/pause", &p.id, t("Pause", "Pausar"), "btn")))
                 }
-                @if p.guest {
+                @if p.may_go {
                     (line(t("Remove", "Eliminar"), html! { (t("Ends everything now, for good.", "Lo cierra todo ya, para siempre.")) },
                         html! { a.link.bad href=(format!("/people/remove?id={}", p.id)) { (t("Remove", "Eliminar")) } }))
                 }

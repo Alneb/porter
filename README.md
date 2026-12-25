@@ -16,6 +16,7 @@ One Rust program, one SQLite file, pages without a web framework, in English and
 | `porter check CONFIG`, `jellyfin-check FILE` | is the file right? |
 | `porter password CONFIG NAME` | a link to choose a password, for the first sign-in |
 | `porter recover CONFIG NAME` | a link for somebody who lost their key |
+| `porter remove CONFIG NAME archive\|delete` | removes somebody the configuration does not name (any more), and what they have in the apps |
 | `porter health URL` | does it answer? For a container's health check |
 | `porter jellyfin-report < LOG` | what the gate would refuse, before it does |
 
