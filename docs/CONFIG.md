@@ -17,13 +17,13 @@ in `people` is taken by somebody who was invited or removed: `serve` then leaves
   prints a link to choose one. Whoever is taken out of the list is paused, not deleted. Everybody else comes with an invite.
 - `includes`: `{"user": ["films", "music"]}`: whoever is in "user" is in the other two as well, and in what those include. Rules, `opens` and
   porter's helpers count all of them. porter refuses to start with a loop, or with a group in `gives` that leads to the owner's.
-- `gives`: the groups the owner can tick for somebody. `name` is what the pages call it. With `app`, all of one app are shown together
-  and `name` says only what sets them apart: `{"group": "music-guest", "app": "Music", "name": "as a guest"}`. If each of an app's groups includes
-  the one below, they are levels, and one of them is chosen.
+- `gives`: the groups the owner can tick for somebody. The pages show the group itself, what is in it, and beside it `app` and `name`:
+  `{"group": "music-guest", "app": "Music", "name": "as a guest"}` is "Music: as a guest". What is in a ticked group is not offered again.
   An app is told every group somebody is in, by a claim or by `Remote-Groups`, except those below another of theirs with the same `app`:
   it hears "music", and not "music-guest" too.
 - `"password_enough": true` in an entry of `gives`: when the owner ticks it, "A password is enough" is ticked already, and can be
   unticked. Nothing changes for who has the group, or gets it through another one. Not for a group that includes others.
+  The owner says it for each person and group, also for groups from `people`, where it starts unticked; never for `owner_group`.
 - A tick stays stored when its group leaves `gives`: it opens nothing meanwhile, porter names it at every start, and it counts again
   when the group is back. A group that gets another name has to be ticked anew. What people have from `people` follows the file, and so
   does everything that comes with another group.

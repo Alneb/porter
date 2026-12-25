@@ -395,7 +395,7 @@ async fn an_invite_with_only_a_password() {
         assert!(again.contains("name=\"one:series\" value=\"1\">"));
         let link = link_in(&o.send(page, page, &form).await.body, "join");
         let said = o.see("/people").await.body;
-        assert_eq!(said.contains("Only a password for: Jellyfin: films."), easy);
+        assert_eq!(said.contains("Only a password for: films."), easy);
         let (code, pw) = (link.split('=').nth(1).unwrap().to_string(), "a long password");
         let form = [("code", &code[..]), ("name", name), ("password", pw), ("again", pw)];
         let mut b = p.browser(AWAY);

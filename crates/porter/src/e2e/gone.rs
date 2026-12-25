@@ -174,11 +174,7 @@ async fn only_the_apps_they_had() {
     // Had the music, and not any more; then came the highest level of the photos, which brings the lower one.
     for gives in [
         &[("id", "b2"), ("gives:music", "1")][..],
-        &[
-            ("id", "b2"),
-            ("gives:photos-admin", "1"),
-            ("level:photos", "photos-admin"),
-        ],
+        &[("id", "b2"), ("gives:photos-admin", "1")],
     ] {
         o.send("/people/one?id=b2", "/people/opens", gives).await;
     }

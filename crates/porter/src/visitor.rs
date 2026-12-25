@@ -235,27 +235,20 @@ pub struct Sent {
 }
 
 impl Sent {
-    /// What was ticked, and what was chosen where an app has levels.
     pub fn gives(&self) -> Vec<String> {
-        let levels = self
-            .rest
-            .iter()
-            .filter(|(k, v)| k.starts_with("level:") && !v.is_empty());
-        let mut all = self.boxes("gives:");
-        all.extend(levels.map(|(_, v)| v.clone()));
-        all.sort();
-        all.dedup();
-        all
+        self.boxes("gives:")
     }
 
-    /// The rows where a password is enough: whatever was ticked, also for what is not given.
+    /// Where a password is enough: also said for what is not given.
     pub fn eased(&self) -> Vec<String> {
         self.boxes("one:")
     }
 
     fn boxes(&self, called: &str) -> Vec<String> {
         let all = self.rest.keys().filter_map(|k| k.strip_prefix(called));
-        all.map(String::from).collect()
+        let mut all: Vec<_> = all.map(String::from).collect();
+        all.sort();
+        all
     }
 }
 

@@ -16,13 +16,12 @@ use signin::session;
 use store::groups::{Given, Groups};
 use store::{DAY, Kind, Transaction, note, params};
 use web::Tab;
-use web::people::{self as pages, Enough, Inviting};
+use web::people::{self as pages, Inviting};
 use web::sign::{self, Sorry, sorry};
 
 use crate::act::{Act, address, new_link};
 use crate::answer::{Answered, Broke, to};
 use crate::app::{App, Shared};
-use crate::config::Give;
 use crate::letters::{self, Letter};
 use crate::tell;
 use crate::visitor::{Asked, Sent, Visit};
@@ -62,10 +61,10 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
-/// What the pages call a group: as in "Music: library", or as the configuration does.
+/// What the pages say beside a group: "Music: library".
 fn name_of(a: &App, group: &str) -> String {
     let Some(g) = a.cfg.gives.iter().find(|g| g.group == group) else {
-        return group.into();
+        return String::new();
     };
     match &g.app {
         Some(app) if *app != g.name && !g.name.is_empty() => format!("{app}: {}", g.name),
@@ -74,34 +73,20 @@ fn name_of(a: &App, group: &str) -> String {
     }
 }
 
-/// The same for many, one per app: "Films: old, new". Of an app's levels only the highest.
-fn words(a: &App, groups: &BTreeSet<String>) -> Vec<String> {
-    let highest = a.groups.highest(groups);
-    let mut all: Vec<(Option<&str>, String)> = Vec::new();
-    for g in a.cfg.gives.iter().filter(|g| highest.contains(&g.group)) {
-        let app = g.app.as_deref().filter(|app| *app != g.name && !g.name.is_empty());
-        match all.iter_mut().find(|(x, _)| app.is_some() && *x == app) {
-            Some((_, said)) => {
-                said.push_str(", ");
-                said.push_str(&g.name);
-            }
-            None => all.push((app, name_of(a, &g.group))),
-        }
-    }
-    let unnamed = highest.iter().filter(|g| !a.cfg.gives.iter().any(|o| o.group == **g));
-    all.into_iter().map(|(_, said)| said).chain(unnamed.cloned()).collect()
-}
-
-/// Of these, those that would ask for both factors, in words.
+/// Of these, those that would ask for both factors.
 fn eased(a: &App, groups: &Groups) -> Vec<String> {
-    words(a, &groups.eased().iter().filter(|g| a.both(g)).cloned().collect())
+    let there = |g: &&String| a.both(g) && a.groups.outermost(&all_given(groups)).contains(*g);
+    groups.eased().iter().filter(there).cloned().collect()
 }
 
-/// What somebody was given, in words: not what comes with it, nor a tick that counts for nothing now.
-fn direct(a: &App, groups: &Groups) -> Vec<String> {
+fn all_given(groups: &Groups) -> BTreeSet<String> {
     let given = groups.given().iter().map(|g| &g.name);
-    let given = given.filter(|g| groups.that_open().contains(g)).cloned().collect();
-    words(a, &a.groups.outermost(&given))
+    given.filter(|g| groups.that_open().contains(g)).cloned().collect()
+}
+
+/// What somebody was given: not what is in it, nor a tick that counts for nothing now.
+fn direct(a: &App, groups: &Groups) -> Vec<String> {
+    a.groups.outermost(&all_given(groups)).into_iter().collect()
 }
 
 /// As somebody would have them who comes with it.
@@ -119,16 +104,8 @@ fn of_invite(a: &App, i: &Invite) -> Groups {
 fn shown(a: &App, t: &Transaction, p: people::Person, now: i64) -> Result<pages::Person> {
     let q = "SELECT invite IS NOT NULL FROM people WHERE id = ?1";
     let guest = t.query_row(q, [&p.id], |r| r.get(0))?;
-    // Of an app only the highest level they have, or "library" would read as if an administrator had no more.
-    let highest = a.groups.highest(&p.groups.that_open().iter().cloned().collect());
-    let listed = p.groups.given().iter().filter(|g| g.listed);
-    let set = listed.map(|g| {
-        let with = a.groups.of(&g.name).filter(|o| highest.contains(o)).cloned().collect();
-        (name_of(a, &g.name), words(a, &with))
-    });
     Ok(pages::Person {
         given: direct(a, &p.groups),
-        set: set.collect(),
         eased: eased(a, &p.groups),
         known_as: p.known_as,
         sessions: session::of(t, &p.id, now)?.len(),
@@ -203,7 +180,7 @@ async fn person(v: &Visit, id: &str) -> Result<Option<(pages::Person, Groups)>> 
 
 fn offer<'a>(
     a: &App,
-    gives: &'a [pages::Row<'a>],
+    gives: &'a [pages::Group<'a>],
     accounts: Option<&'a pages::Accounts>,
     p: Option<&pages::Person>,
 ) -> pages::Offer<'a> {
@@ -275,134 +252,71 @@ struct Ticks {
 
 impl Ticks {
     fn stored(a: &App, has: &Groups) -> Self {
-        let mine: Vec<_> = has.given().iter().filter(|g| !g.listed).collect();
+        let mine = has.given();
         let eased = mine.iter().filter(|g| g.eased).map(|g| g.name.clone());
         // The default is for what the owner gives from now on, not for what somebody has.
         let new = a.cfg.gives.iter().filter(|g| g.password_enough);
         let new = new.filter(|g| !mine.iter().any(|m| m.name == g.group));
         Ticks {
             eased: eased.chain(new.map(|g| g.group.clone())).collect(),
-            groups: mine.iter().map(|g| g.name.clone()).collect(),
+            groups: mine.iter().filter(|g| !g.listed).map(|g| g.name.clone()).collect(),
         }
     }
 
-    fn typed(a: &App, f: &Sent) -> Self {
-        let said = f.eased();
-        let easy = |all: &[&Give], g: &Give| {
-            let box_of = if each(all) { &g.group } else { &all[0].group };
-            said.contains(box_of)
-        };
-        let all = by_app(a);
-        let eased = all.iter().flat_map(|(_, all)| all.iter().filter(|g| easy(all, g)));
+    fn typed(f: &Sent) -> Self {
         Ticks {
-            eased: eased.map(|g| g.group.clone()).collect(),
+            eased: f.eased(),
             groups: f.gives(),
         }
     }
 }
 
-/// Does each group of an app have its own "a password is enough"? Usually the app has one. Where only some of its groups
-/// start with it, one for all would carry it over from "as a guest" to "library".
-fn each(all: &[&Give]) -> bool {
-    let easy = all.iter().filter(|g| g.password_enough).count();
-    easy > 0 && easy < all.len()
-}
-
-/// The groups of one app, in the order of the configuration; of levels, the lowest first. Without `app` each is alone.
-fn by_app(a: &App) -> Vec<(bool, Vec<&Give>)> {
-    let mut all: Vec<(bool, Vec<&Give>)> = Vec::new();
-    for g in &a.cfg.gives {
-        match all.iter_mut().find(|(_, o)| g.app.is_some() && o[0].app == g.app) {
-            Some((_, o)) => o.push(g),
-            None => all.push((false, vec![g])),
-        }
-    }
-    for (levels, all) in &mut all {
-        let below = |x: &Give, y: &Give| a.groups.includes(&y.group, &x.group);
-        *levels = all.len() > 1
-            && all
-                .iter()
-                .enumerate()
-                .all(|(n, x)| all[..n].iter().all(|y| below(x, y) || below(y, x)));
-        if *levels {
-            all.sort_by_key(|g| a.groups.of(&g.group).count());
-        }
-    }
-    all
-}
-
-/// What to give to somebody, app by app. What they have through another group is there to be read, and an app where
-/// the configuration leaves nothing to choose is not there at all: `set` says that on their page.
-fn rows<'a>(a: &'a App, has: &Groups, ticks: &Ticks) -> Vec<pages::Row<'a>> {
+/// Somebody's groups and those the owner can give: first what the configuration gave, then what is ticked, then the
+/// rest in the configuration's order. What is in a group from the configuration is not there: nothing is to choose.
+fn tiles<'a>(a: &'a App, has: &'a Groups, ticks: &Ticks) -> Vec<pages::Group<'a>> {
     let ticked = |g: &str| ticks.groups.iter().any(|t| t == g);
-    let listed: Vec<&str> = has.given().iter().filter(|g| g.listed).map(|g| &g.name[..]).collect();
-    let all = by_app(a).into_iter().filter_map(|(levels, all)| {
-        let here = |g: &str| all.iter().any(|o| o.group == g);
-        // Another level is another choice of the same, and not a group it comes with.
-        let others = ticks.groups.iter().map(|g| &g[..]).filter(|g| !(levels && here(g)));
-        let others: Vec<&str> = listed.iter().copied().chain(others).collect();
-        let inside = |g: &str| {
-            let from = others
-                .iter()
-                .filter(|o| **o == g && listed.contains(o) || a.groups.includes(o, g));
-            from.map(|o| name_of(a, o)).collect::<Vec<_>>()
-        };
-        let set = |g: &Give| listed.iter().any(|l| *l == g.group || a.groups.includes(l, &g.group));
-        if all.iter().all(|g| set(g)) {
-            return None;
+    let mut listed: Vec<&str> = has.given().iter().filter(|g| g.listed).map(|g| &g.name[..]).collect();
+    listed.sort_by_key(|l| a.cfg.gives.iter().position(|g| g.group == *l).unwrap_or(usize::MAX));
+    let in_one_of = |g: &str, all: &[&str]| all.iter().any(|o| a.groups.includes(o, g));
+    let gives = a.cfg.gives.iter().map(|g| &g.group[..]);
+    let free = gives.filter(|g| !listed.contains(g) && (ticked(g) || !in_one_of(g, &listed)));
+    let mut free: Vec<&str> = free.collect();
+    free.sort_by_key(|g| !ticked(g));
+    let on: Vec<&str> = listed
+        .iter()
+        .copied()
+        .chain(free.iter().copied().filter(|g| ticked(g)))
+        .collect();
+    let tile = |g: &&'a str| {
+        let has: Vec<&'a str> = a.groups.of(g).map(|o| &o[..]).collect();
+        let holds = has.iter().copied().filter(|o| !in_one_of(o, &has)).collect();
+        pages::Group {
+            group: g,
+            name: name_of(a, g),
+            ticked: ticked(g),
+            fixed: listed.contains(g),
+            inside: in_one_of(g, &on),
+            holds,
+            has,
+            easy: a.both(g).then(|| ticks.eased.iter().any(|e| e == g)),
         }
-        let asks: Vec<_> = all.iter().filter(|g| a.both(&g.group)).collect();
-        let easy = |g: &str| ticks.eased.iter().any(|e| e == g);
-        // What opens the app besides, and with both factors.
-        let mut stricter: Vec<String> = Vec::new();
-        for o in others.iter().filter(|o| listed.contains(o) || !here(o) && !easy(o)) {
-            if asks.iter().any(|g| **o == g.group || a.groups.includes(o, &g.group)) {
-                stricter.push(name_of(a, o));
-            }
-        }
-        let enough = if asks.is_empty() {
-            Enough::Always
-        } else if stricter.is_empty() && each(&all) {
-            Enough::Each
-        } else if stricter.is_empty() {
-            let mut chosen = asks.iter().filter(|g| ticked(&g.group)).peekable();
-            Enough::Chosen(match chosen.peek() {
-                Some(_) => chosen.all(|g| easy(&g.group)),
-                None => asks.iter().all(|g| easy(&g.group)),
-            })
-        } else {
-            Enough::Never(stricter)
-        };
-        let choices = all.iter().map(|g| pages::Choice {
-            group: &g.group,
-            name: &g.name,
-            about: &g.about,
-            ticked: ticked(&g.group),
-            easy: (enough == Enough::Each && a.both(&g.group)).then(|| easy(&g.group)),
-            inside: inside(&g.group),
-            brings: words(a, &a.groups.of(&g.group).filter(|o| !here(o)).cloned().collect()),
-            has: a.groups.of(&g.group).map(|g| &g[..]).collect(),
-        });
-        Some(pages::Row {
-            app: all[0].app.as_deref().unwrap_or(&all[0].name),
-            levels,
-            all: choices.collect(),
-            enough,
-        })
-    });
-    all.collect()
+    };
+    listed.iter().chain(&free).map(tile).collect()
 }
 
-/// What a form's rows give: group, given, a password is enough. Not what the configuration gives them already.
-fn chosen(a: &App, has: &Groups, rows: &[pages::Row]) -> Vec<(String, bool, bool)> {
-    let all = rows.iter().flat_map(|r| r.all.iter().map(move |c| (r, c)));
-    let all = all.filter(|(_, c)| !has.is_listed(c.group));
-    all.map(|(r, c)| {
-        let easy = r.enough == Enough::Chosen(true) || c.easy == Some(true);
-        let easy = c.ticked && easy && a.both(c.group);
-        (c.group.to_string(), c.ticked, easy)
-    })
-    .collect()
+/// What a form says: group, given, a password is enough.
+fn chosen(all: &[pages::Group]) -> Vec<(String, bool, bool)> {
+    let one = |g: &pages::Group| {
+        let given = g.ticked || g.fixed;
+        (g.group.to_string(), given, given && g.easy == Some(true))
+    };
+    all.iter().map(one).collect()
+}
+
+/// An owner always proves both: nothing to choose there.
+fn of_owner<'a>(all: Vec<pages::Group<'a>>) -> Vec<pages::Group<'a>> {
+    let fixed = all.into_iter().filter(|g| g.fixed);
+    fixed.map(|g| pages::Group { easy: None, ..g }).collect()
 }
 
 pub async fn one(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
@@ -412,10 +326,14 @@ pub async fn one(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
         Some((p, has)) => {
             let until = p.until.map(|u| pages::iso(u - 1)).unwrap_or_default();
             let free = choice(&v, Some(&p)).await?;
+            let mut all = tiles(a, &has, &Ticks::stored(a, &has));
+            if p.owner {
+                all = of_owner(all);
+            }
             v.ok(pages::one(
                 &v.look,
                 &p,
-                &offer(a, &rows(a, &has, &Ticks::stored(a, &has)), free.as_ref(), Some(&p)),
+                &offer(a, &all, free.as_ref(), Some(&p)),
                 &until,
                 None,
             ))
@@ -614,7 +532,7 @@ pub async fn set_opens(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         return Ok(to("/people"));
     };
     let free = choice(&v, Some(&p)).await?;
-    let boxes = rows(a, &has, &Ticks::typed(a, &f));
+    let boxes = tiles(a, &has, &Ticks::typed(&f));
     let (end, account) = match (until(&f.until, v.now), known_as(a, &f, free.as_ref())) {
         (Some(end), Ok(account)) => (end, account),
         (end, _) => {
@@ -630,7 +548,7 @@ pub async fn set_opens(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         }
     };
     let may_choose = free.is_some();
-    let given = chosen(a, &has, &boxes);
+    let given = chosen(&boxes);
     let owners = a.cfg.owner_group.clone();
     let work = move |t: &Transaction, by: By, id: &str, now| {
         let p = people::get(t, id)?.ok_or(No::Person)?;
@@ -638,9 +556,11 @@ pub async fn set_opens(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
             return Err(No::Person.into());
         }
         let guest = is_guest(t, id).is_ok();
-        // Only what the page had to tick, and not where the configuration gives it: any other stays as it is.
+        // Only what the page had to tick; any other stays as it is. Of the configuration's only whether a password is enough.
         for (group, on, one_ok) in &given {
             if p.groups.is_listed(group) {
+                let q = "UPDATE groups SET one_ok = ?3 WHERE person = ?1 AND name = ?2 AND listed";
+                t.execute(q, params![id, group, one_ok])?;
                 continue;
             }
             t.execute("DELETE FROM groups WHERE person = ?1 AND name = ?2", [id, group])?;
@@ -728,7 +648,7 @@ pub async fn invite_page(Owner(v): Owner) -> Answered {
     let (free, nobody) = (choice(&v, None).await?, Groups::default());
     v.ok(pages::invite(
         &v.look,
-        &offer(a, &rows(a, &nobody, &Ticks::stored(a, &nobody)), free.as_ref(), None),
+        &offer(a, &tiles(a, &nobody, &Ticks::stored(a, &nobody)), free.as_ref(), None),
         &Inviting::default(),
         None,
     ))
@@ -746,7 +666,8 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
         wait: !f.wait.is_empty(),
         known_as: f.known_as.clone(),
     };
-    let boxes = rows(a, &Groups::default(), &Ticks::typed(a, &f));
+    let nobody = Groups::default();
+    let boxes = tiles(a, &nobody, &Ticks::typed(&f));
     let free = choice(&v, None).await?;
     let again = |say| {
         let page = pages::invite(&v.look, &offer(a, &boxes, free.as_ref(), None), &written, Some(say));
@@ -767,7 +688,7 @@ pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
     let may: Vec<String> = a.cfg.gives.iter().map(|g| g.group.clone()).collect();
     let (act, by) = (v.act(), v.name());
     let gives = f.gives();
-    let easy = chosen(a, &Groups::default(), &boxes).into_iter().filter(|g| g.2);
+    let easy = chosen(&boxes).into_iter().filter(|g| g.2);
     let eased: Vec<_> = easy.map(|g| g.0).collect();
     let work = move |t: &Transaction| {
         act.still(t)?;

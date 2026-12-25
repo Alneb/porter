@@ -126,9 +126,9 @@ pub struct Give {
     /// "A password is enough" is ticked beforehand when the owner gives it.
     #[serde(default)]
     pub password_enough: bool,
-    /// A line under it, such as that everybody shares one account there.
-    #[serde(default)]
-    pub about: String,
+    /// Not shown any more; files that still have it are read.
+    #[serde(default, rename = "about")]
+    _about: serde::de::IgnoredAny,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -451,6 +451,18 @@ async fn a_password_is_enough() {
     o.send(one, "/people/opens", &[("id", "b2"), ("gives:films", "1")])
         .await;
     assert_ne!(b.open(PHOTOS).await.status, 200, "and back, for a session that is open");
+    // The same for what the configuration gave, but never for an owner.
+    o.send(one, "/people/opens", &[("id", "b2"), ("one:other", "1")]).await;
+    assert_eq!(b.open(ROUTER).await.status, 200);
+    p.app.follow().await.unwrap();
+    assert!(o.see(one).await.body.contains("name=\"one:other\" value=\"1\" checked"));
+    o.send(one, "/people/opens", &[("id", "b2")]).await;
+    assert_ne!(b.open(ROUTER).await.status, 200);
+    let mine = o.see("/people/one?id=c3").await.body;
+    assert!(mine.contains("<strong>admin</strong>") && !mine.contains("one:admin"));
+    o.send(one, "/people/opens", &[("id", "c3"), ("one:admin", "1")]).await;
+    let eased = |t: &store::Transaction| Ok(t.query_row("SELECT sum(one_ok) FROM groups", [], |r| r.get::<_, i64>(0))?);
+    assert_eq!(p.app.store.change(eased).await.unwrap(), 0);
 
     // The same on an invite.
     let form = [("name", "Eva"), ("gives:films", "1"), ("days", "7"), ("one:films", "1")];

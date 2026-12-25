@@ -394,7 +394,7 @@ async fn ticking_groups_for_somebody_in_the_configuration() {
     let one = "/people/one?id=b2";
     let page = o.see(one).await.body;
     assert!(
-        page.contains("Set in the server's configuration")
+        page.contains("From the configuration")
             && page.contains("<strong>other</strong>")
             && !page.contains("name=\"until\"")
     );
@@ -418,11 +418,11 @@ async fn ticking_groups_for_somebody_in_the_configuration() {
     o.send(one, "/people/opens", &[("id", "b2")]).await;
     assert_eq!(groups("b2").await.unwrap(), "other");
 
-    // Given by the configuration as well: no tick, and a form cannot take it away or ease it.
+    // Given by the configuration as well: no tick, and a form cannot take it away. Nothing asks for more there, so there is nothing to ease.
     p.sql("INSERT INTO groups (person, name, listed) VALUES ('b2', 'series', 1)")
         .await;
     let page = o.see(one).await.body;
-    assert!(page.contains("<strong>Jellyfin: series</strong>") && !page.contains("gives:series"));
+    assert!(page.contains("<strong>series</strong>") && !page.contains("gives:series"));
     for form in [
         &[("id", "b2")][..],
         &[("id", "b2"), ("gives:series", "1"), ("one:series", "1")],

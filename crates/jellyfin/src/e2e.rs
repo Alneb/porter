@@ -1086,6 +1086,32 @@ async fn a_porter_name_never_takes_over_a_jellyfin_account() {
     t.login("carol", "pw-carol", OUTSIDE).await.token();
 }
 
+/// Jellyfin may let people change their name there: it is still the same account, and the new name opens nothing.
+#[tokio::test]
+async fn a_name_changed_in_jellyfin() {
+    let (t, dir) = with_people().await;
+    t.login("ana", "dir-ana", OUTSIDE).await.token();
+    let id = {
+        let mut jf = t.jf.lock().unwrap();
+        let (id, m) = jf.made.iter_mut().next().unwrap();
+        m.0 = "nova".into();
+        id.clone()
+    };
+    t.follow().await;
+    let tok = t.login("ana", "dir-ana", OUTSIDE).await.token();
+    assert_eq!(t.code("GET", "/Items", OUTSIDE, Some(&tok)).await, 204);
+    assert_eq!(t.jf.lock().unwrap().made.len(), 1, "no second account");
+    assert_eq!(t.login("nova", "dir-ana", OUTSIDE).await.status, 401);
+    // Somebody who has that name at porter does not get their account.
+    dir.with("nova", "dir-nova", &["active", "jellyfin-1"]);
+    assert_eq!(t.login("nova", "dir-nova", OUTSIDE).await.status, 401);
+    // And pausing still finds it.
+    dir.with("ana", "dir-ana", &["jellyfin-1"]);
+    t.follow().await;
+    assert_eq!(t.policy("nova")["IsDisabled"], true);
+    assert_eq!(t.jf.lock().unwrap().made.keys().collect::<Vec<_>>(), [&id]);
+}
+
 #[tokio::test]
 async fn a_new_account_without_its_limits_is_taken_back() {
     let (t, _) = with_people().await;

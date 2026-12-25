@@ -123,11 +123,16 @@ fn one(t: &Transaction, p: &Listed, now: i64) -> Result<()> {
             id
         }
     };
-    t.execute("DELETE FROM groups WHERE person = ?1 AND listed", [&id])?;
+    // Those that stay keep what the owner said of the password.
+    let mut q = t.prepare("SELECT name FROM groups WHERE person = ?1 AND listed")?;
+    let had = q.query_map([&id], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+    for g in had.iter().filter(|g| !p.groups.contains(g)) {
+        t.execute("DELETE FROM groups WHERE person = ?1 AND name = ?2", [&id, g])?;
+    }
     for g in &p.groups {
-        // Also ticked: the configuration counts, and asks what it asks.
+        // Ticked until now: from here on the configuration counts, and asks what it asks.
         let q = "INSERT INTO groups (person, name, listed) VALUES (?1, ?2, 1)
-                 ON CONFLICT (person, name) DO UPDATE SET listed = 1, one_ok = 0";
+                 ON CONFLICT (person, name) DO UPDATE SET one_ok = one_ok AND listed, listed = 1";
         t.execute(q, [&id, g])?;
     }
     Ok(())
@@ -195,6 +200,10 @@ mod tests {
             follow(t, &[ana(&["films"])], 8)?;
             let p = crate::all(t)?.remove(0);
             assert!(p.groups.is_listed("films") && p.groups.eased().is_empty());
+            // What the owner says of it there stays with it.
+            t.execute("UPDATE groups SET one_ok = 1 WHERE name = 'films'", [])?;
+            follow(t, &[ana(&["films", "user"])], 9)?;
+            assert_eq!(crate::all(t)?.remove(0).groups.eased(), ["films"]);
             follow(t, &[ana(&["user"])], 9)?;
             assert_eq!(of(t).2, ["user"]);
             // Out of the configuration, and let in again by the owner: only with what the owner ticked.

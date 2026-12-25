@@ -114,26 +114,27 @@ p.about + fieldset, p.about + ul.rows { margin-top: .5rem; }
 fieldset { border: 0; margin: 0 0 1.25rem; padding: 0; min-width: 0; }
 legend { padding: 0; margin-bottom: .25rem; font-size: var(--sm); font-weight: 600; }
 .pick { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .75rem; align-items: start; padding: .5rem; border-bottom: 1px solid var(--line); cursor: pointer; }
-/* What somebody may open: the app on the left, what can be given there on the right */
-.apps { border-top: 1px solid var(--line); margin-bottom: 1.25rem; }
-.app { display: grid; grid-template-columns: 13rem minmax(0, 1fr); gap: 0 1rem; padding: .5rem; border-bottom: 1px solid var(--line); }
-.app .name { padding: .25rem 0; font-size: var(--sm); font-weight: 600; overflow-wrap: anywhere; }
-.app .pick { border: 0; padding: .25rem 0; font-size: var(--sm); }
-.app .pick input, .enough input { margin: .1rem 0 0; }
-.app .pick:hover { background: none; }
-.fact { margin: 0; padding: .25rem 0; font-size: var(--sm); color: var(--muted); }
-.enough { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .75rem; margin-top: .25rem; padding: .375rem 0 .25rem; border-top: 1px solid var(--line); font-size: var(--sm); cursor: pointer; }
-.enough input { width: 1.125rem; height: 1.125rem; accent-color: var(--accent); }
-/* It matters only once something is chosen. A browser that does not know :has shows it always. */
-.app:not(:has(.pick:not(.none) input:checked, input[type=hidden])) .enough { display: none; }
-.enough.own { border: 0; margin: 0 0 .25rem 1.875rem; padding: .125rem 0; }
-.pick:not(:has(input:checked)) + .enough.own, .pick[hidden] + .enough.own { display: none; }
-.app [hidden] { display: none; }
+/* Somebody's groups: a tile each */
+.groups { display: grid; grid-template-columns: repeat(auto-fill, minmax(9.75rem, 1fr)); gap: .5rem; margin: .75rem 0 1.25rem; }
+.part + .groups { margin-top: 0; }
+.group.wide { grid-column: 1 / -1; }
+.group { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--r); font-size: var(--sm); }
+.group[hidden] { display: none; }
+.group .what { flex: 1; display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .625rem; align-items: start; padding: .625rem; cursor: pointer; }
+.group.fixed .what { grid-template-columns: minmax(0, 1fr); cursor: default; }
+.group label:hover { background: var(--hover); }
+.group .what strong { font-size: var(--sm); color: var(--fg); overflow-wrap: anywhere; }
+.group small { display: block; color: var(--muted); font-size: var(--sm); }
+.group input { width: 1.125rem; height: 1.125rem; margin: .1rem 0 0; accent-color: var(--accent); }
+.group.fixed, .group:has(.what input:checked) { border-color: var(--line-2); }
+.enough { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .625rem; padding: .5rem .625rem; border-top: 1px solid var(--line); cursor: pointer; }
+/* It matters only once the group is given. A browser that does not know :has shows it always. */
+.group:not(.fixed, :has(.what input:checked)) .enough { display: none; }
+.what .names { display: flex; flex-wrap: wrap; gap: .25rem; margin: .25rem 0; }
+.names b { padding: 0 .375rem; border-radius: var(--r); background: var(--tile); color: var(--fg); font-size: var(--xs); font-weight: 400; }
 h2.part { font-size: var(--sm); font-weight: 700; margin: 0 0 .375rem; }
-p.about + .apps { margin-top: .5rem; }
-@media (max-width: 40rem) { .app { grid-template-columns: minmax(0, 1fr); } }
 ul.opens { list-style: none; margin: 0; padding: 0; font-size: var(--sm); color: var(--muted); }
-:not(.set) > .pick:first-of-type { border-top: 1px solid var(--line); }
+.pick:first-of-type { border-top: 1px solid var(--line); }
 .pick:hover { background: var(--hover); }
 .pick input { width: 1.125rem; height: 1.125rem; margin: .2rem 0 0; accent-color: var(--accent); }
 .pick small { display: block; }

@@ -1,6 +1,6 @@
 # The pages
 
-A tool, not a landing page. Ink on paper, thin rules, 3px corners, one link blue. No cards,
+A tool, not a landing page. Ink on paper, thin rules, 3px corners, one link blue. No
 shadows, pills, gradients or uppercase. One stylesheet, `crates/web/src/style.css`; every colour is a `light-dark()` pair.
 
 - One main button per page, in ink. Other actions have a border; small ones are links; ending or removing is red.

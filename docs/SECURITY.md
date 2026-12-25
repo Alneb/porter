@@ -6,7 +6,7 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 ## Proof
 1. A session holds what was proved **in it**: password, code, key. Owning a second factor counts for nothing.
 2. A passkey counts as two factors only if the key itself checked the person (user verification required and confirmed); otherwise as one.
-3. A rule or app that wants two factors gets them, whatever the account usually does. The owner can ease it for the groups they tick, per person. A new session id at sign-in and at every added proof.
+3. A rule or app that wants two factors gets them, whatever the account usually does. The owner can ease it per person and group, except for the owner's own group. A new session id at sign-in and at every added proof.
 4. Changing a password, key, code or PIN asks for a fresh proof (minutes), also at home: a key or code from who has one; otherwise
    the password. The first key or code, another email address and a backup one can be set up at home, or within a day of choosing the password with a link: a stolen password is not enough.
 5. Being home may open what the configuration says. It is never the administrator's sign-in.

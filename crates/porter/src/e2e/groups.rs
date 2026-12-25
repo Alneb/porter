@@ -133,67 +133,56 @@ async fn included_groups_open_and_ease_nothing() {
 }
 
 #[tokio::test]
-async fn the_page_offers_what_they_do_not_have() {
+async fn the_page_shows_groups_and_what_is_in_them() {
     let p = with_levels().await;
     let mut o = owner(&p).await;
     let ana = "/people/one?id=a1";
     let page = o.see(ana).await.body;
     for (there, what) in [
-        (true, "as a guest, comes with user"),
-        (true, "films, comes with user"),
+        // From the configuration, with what is in it; that is offered nowhere else.
+        (
+            true,
+            "<strong>user</strong><small class=\"holds\">In it: films, music-guest</small>",
+        ),
+        (false, "gives:user"),
         (false, "gives:films"),
-        (false, "value=\"music-guest\""),
-        (true, "value=\"music\""),
+        (false, "gives:music-guest"),
+        (true, "gives:music\""),
+        (true, "<strong>music</strong><small>Music (Player): library</small>"),
+        // Of what is in what is in it, nothing.
+        (true, "In it: books, films, music</small>"),
         (true, "gives:series"),
-        // Her guest's place in the app asks for both already.
-        (false, "one:music-guest"),
-        (true, "Asks for a code or key too, because of user"),
+        // The app's own text is not shown, and nothing about a password where nothing asks for more.
+        (false, "Songs of their own"),
+        (false, "one:series"),
+        (true, "one:music\""),
     ] {
-        assert_eq!(page.contains(what), there, "{what}");
+        assert_eq!(page.contains(what), there, "{what}: {page}");
     }
-    // A smaller tick, then one that covers it: said, kept, and there again when the larger one goes.
-    let save = [("id", "a1"), ("gives:books", "1"), ("level:music-guest", "music")];
+    // A smaller tick, then one that covers it: hidden, kept, and there again when the larger one goes.
+    let save = [("id", "a1"), ("gives:books", "1"), ("gives:music", "1")];
     o.send(ana, "/people/opens", &save).await;
     assert_eq!(p.ticked("a1").await, ["books", "music"]);
-    o.send(
-        ana,
-        "/people/opens",
-        &[("id", "a1"), ("gives:books", "1"), ("gives:friends", "1")],
-    )
-    .await;
-    let page = o.see(ana).await.body;
-    assert!(page.contains("comes with Everything for friends"));
-    assert!(page.contains("<input type=\"hidden\" name=\"gives:books\" value=\"1\">"));
+    let hidden = "data-group=\"books\" data-has=\"\" hidden";
+    assert!(!o.see(ana).await.body.contains(hidden));
+    let save = [("id", "a1"), ("gives:books", "1"), ("gives:friends", "1")];
+    o.send(ana, "/people/opens", &save).await;
+    assert!(o.see(ana).await.body.contains(hidden));
     assert_eq!(p.ticked("a1").await, ["books", "friends"]);
-    let list = o.see("/people").await.body;
-    assert!(
-        list.contains("Groups: Everything for friends; user."),
-        "what she was given: {list}"
-    );
-    assert!(!list.contains("as a guest") && !list.contains("Books"));
     // An invite, for somebody who has nothing yet.
-    let page = o.see("/people/invite").await.body;
-    assert!(page.contains("value=\"music-guest\"") && page.contains("name=\"one:music-guest\""));
     let form = [
         ("name", "Eva"),
         ("days", "7"),
-        ("level:music-guest", "music"),
+        ("gives:music", "1"),
         ("gives:films", "1"),
-        ("one:music-guest", "1"),
+        ("one:music", "1"),
         ("one:films", "1"),
     ];
-    let wrong: Vec<_> = form
-        .iter()
-        .copied()
-        .chain([("gives:friends", "1"), ("until", "soon")])
-        .collect();
-    let again = o.send("/people/invite", "/people/invite", &wrong).await.body;
-    assert!(again.contains("library, comes with Everything for friends"), "{again}");
     let made = o.send("/people/invite", "/people/invite", &form).await.body;
     let link = link_in(&made, "join");
     let list = o.see("/people").await.body;
     assert!(
-        list.contains("Only a password for: Music (Player): library."),
+        list.contains("Only a password for: music."),
         "nothing asks more for films"
     );
     let (code, pw) = (link.split('=').nth(1).unwrap(), "a long password");
@@ -204,60 +193,28 @@ async fn the_page_offers_what_they_do_not_have() {
     assert_eq!(p.ticked("c3").await, ["films", "music*"]);
 }
 
-/// The list says what somebody was given: not what comes with it, and of an app's levels only the highest.
+/// The list names the groups somebody was given, and not what is in those.
 #[tokio::test]
 async fn the_list_counts_nothing_twice() {
     let p = with_levels().await;
     let mut o = owner(&p).await;
-    let row = |list: &str, name: &str| {
-        let from = list.find(&format!("<strong>{name}</strong>")).unwrap();
-        list[from..]
-            .split("</li><li class=\"tiled\">")
-            .next()
-            .unwrap()
-            .split("<div class=\"do\">")
-            .next()
-            .unwrap()
-            .to_string()
-    };
-    // From the configuration: "user", which brings the guest and the films. Ticked: all levels, and more films.
-    p.tick(&["music-guest", "music", "music-admin", "films", "gone-since"])
-        .await;
-    let ana = row(&o.see("/people").await.body, "ana");
-    assert!(ana.contains("Groups: Music (Player): administrator; user."), "{ana}");
-    for not in ["guest", "library", "films", "gone-since", "<ul"] {
-        assert!(!ana.contains(not), "{not}: {ana}");
+    for (ticks, said) in [
+        (
+            &["music-guest", "music", "music-admin", "films", "gone-since"][..],
+            "<b>music-admin</b> <b>user</b> ",
+        ),
+        (
+            &["friends", "music", "series"],
+            "<b>friends</b> <b>series</b> <b>user</b> ",
+        ),
+        (&[], "<b>user</b> "),
+    ] {
+        p.tick(ticks).await;
+        let list = o.see("/people").await.body;
+        let ana = list.split("<strong>ana</strong>").nth(1).unwrap();
+        let names = ana.split("<span class=\"names\">").nth(1).unwrap();
+        assert_eq!(names.split("</span>").next().unwrap(), said);
     }
-    // Her own page tells more, but not that she is a guest.
-    let page = o.see("/people/one?id=a1").await.body;
-    let groups = page.split("May also open").next().unwrap();
-    assert!(
-        groups.contains("<li>Jellyfin: films</li>") && !groups.contains("guest"),
-        "{groups}"
-    );
-    // Of an app that levels come to in two ways, the higher one.
-    p.tick(&["friends", "music", "series"]).await;
-    let ana = row(&o.see("/people").await.body, "ana");
-    assert!(
-        ana.contains("Groups: Jellyfin: series; Everything for friends; user."),
-        "{ana}"
-    );
-    // Somebody invited, and the invite: a line per app.
-    let form = [
-        ("name", "Eva"),
-        ("level:music-guest", "music"),
-        ("gives:films", "1"),
-        ("gives:series", "1"),
-    ];
-    let made = o.send("/people/invite", "/people/invite", &form).await.body;
-    let link = link_in(&made, "join");
-    let lines = "<ul class=\"opens\"><li>Music (Player): library</li><li>Jellyfin: films, series</li></ul>";
-    assert!(o.see("/people").await.body.contains(lines), "the invite");
-    let (code, pw) = (link.split('=').nth(1).unwrap(), "a long password");
-    let form = [("code", code), ("name", "eva"), ("password", pw), ("again", pw)];
-    p.browser(AWAY).send(&link, "/join", &form).await;
-    let eva = row(&o.see("/people").await.body, "eva");
-    assert!(eva.contains(lines), "{eva}");
 }
 
 /// Being in a group that includes the owner's does not make an owner.
@@ -291,11 +248,7 @@ async fn a_password_is_enough_from_the_start() {
         );
     }
     // As a browser without the script sends it: all the boxes, also the hidden ones.
-    let guest = [
-        ("id", "b2"),
-        ("level:music-guest", "music-guest"),
-        ("one:music-guest", "1"),
-    ];
+    let guest = [("id", "b2"), ("gives:music-guest", "1"), ("one:music-guest", "1")];
     o.send(bob, "/people/opens", &guest).await;
     assert_eq!(p.ticked("b2").await, ["music-guest*"]);
     let mut b = p.browser(AWAY);
@@ -312,14 +265,14 @@ async fn a_password_is_enough_from_the_start() {
     o.send(bob, "/people/opens", &[("id", "b2"), ("one:music-guest", "1")])
         .await;
     assert!(p.ticked("b2").await.is_empty());
-    let higher = [("id", "b2"), ("level:music-guest", "music"), ("one:music-guest", "1")];
+    let higher = [("id", "b2"), ("gives:music", "1"), ("one:music-guest", "1")];
     o.send(bob, "/people/opens", &higher).await;
     assert_eq!(p.ticked("b2").await, ["music"]);
     // Through an invite.
     let form = [
         ("name", "Eva"),
         ("days", "7"),
-        ("level:music-guest", "music-guest"),
+        ("gives:music-guest", "1"),
         ("one:music-guest", "1"),
     ];
     let made = o.send(invite, invite, &form).await.body;

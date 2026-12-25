@@ -39,45 +39,15 @@
       }
     });
   }
-  // What comes with something ticked is a fact and not a choice; porter says the same once the form is sent.
-  for (const apps of document.querySelectorAll(".apps")) {
-    const all = [...apps.querySelectorAll(".pick[data-group]")];
-    const say = (el, name, from) => { el.textContent = `${name ? name + ", " : ""}${apps.dataset.with} ${from}`; };
-    const title = (p) => {
-      const app = p.closest(".app").querySelector(".name").textContent;
-      return p.dataset.name && p.dataset.name !== app ? `${app}: ${p.dataset.name}` : app;
+  // What is in a ticked group needs no tick of its own; porter says the same once the form is sent.
+  for (const box of document.querySelectorAll(".groups")) {
+    const all = [...box.children];
+    const on = (g) => g.classList.contains("fixed") || g.querySelector(".what input").checked;
+    const show = () => {
+      for (const g of all) g.hidden = all.some((o) => o !== g && on(o) && o.dataset.has.split("\n").includes(g.dataset.group));
     };
-    for (const p of all) {
-      p.fact = document.createElement("p");
-      p.fact.className = "fact";
-      p.before(p.fact);
-    }
-    const none = [...apps.querySelectorAll(".pick.none span")].map((el) => [el, el.textContent]);
-    const level = (p) => p.querySelector("input[type=radio]");
-    const first = (p) => p.closest(".app").querySelector(".none input");
-    const comes = (p) => all.filter((o) => o.querySelector("input").checked && o.dataset.has.split("\n").includes(p.dataset.group)
-      && !(level(p) && o.closest(".app") === p.closest(".app"))).map(title).join(", ");
-    const show = (ev) => {
-      for (const [el, text] of none) el.textContent = text;
-      // A chosen level that comes with something else now is the first line, and chosen again when that goes.
-      for (const p of all.filter(level)) {
-        if (ev && ev.target.name === level(p).name) p.held = false;
-        if (comes(p)) {
-          if (level(p).checked) { p.held = true; first(p).checked = true; }
-        } else if (p.held) { p.held = false; level(p).checked = true; }
-      }
-      for (const p of all) {
-        const row = p.closest(".app");
-        const from = comes(p);
-        p.hidden = Boolean(from);
-        p.fact.hidden = !from || Boolean(level(p));
-        if (!from) continue;
-        const own = p.dataset.name === row.querySelector(".name").textContent ? "" : p.dataset.name;
-        say(level(p) ? row.querySelector(".none span") : p.fact, own, from);
-      }
-    };
-    apps.addEventListener("change", show);
-    show(null);
+    box.addEventListener("change", show);
+    show();
   }
   // Coming back to a page with the back button.
   window.addEventListener("pageshow", (ev) => { if (ev.persisted) location.reload(); });
