@@ -7,6 +7,7 @@ shadows, pills, gradients or uppercase. One stylesheet, `crates/web/src/style.cs
 - The list of people says who has no confirmed email and who has no second factor: in red beside the name if something of theirs asks for one, as a plain fact otherwise.
 - Two places: **My account** (password and keys, devices, app tokens, signing out everywhere, and for guests deleting it) and, for the owner, **People** (waiting, members, guests,
   open invites, what happened lately). Switching account is beside the name in the corner. Guests have no menu, only their account.
+- In the list of accounts a click anywhere in a row switches to it, except on "Forget".
 - Every other page has the way back above its title.
 - Pages for people without an account, or on their way in, ask one thing at a time in a narrow column.
 - English and Spanish, from the browser's language, with a switch. Every text exists in both.

@@ -73,11 +73,7 @@ pub fn hub(l: &Look, keys: usize, codes: bool, sessions: usize, guest: bool, tok
                 1 => t(", 1 key", ", 1 llave").into(),
                 n => format!(", {n} {}", t("keys", "llaves")),
             };
-            let codes = if c {
-                t(", codes from an app", ", códigos de una app")
-            } else {
-                ""
-            };
+            let codes = if c { t(", codes", ", códigos") } else { "" };
             format!("{}{keys}{codes}", t("Password", "Contraseña"))
         }
     };
@@ -169,6 +165,8 @@ pub struct Ways {
     pub password_at: Option<i64>,
     pub keys: Vec<Key>,
     pub codes_at: Option<i64>,
+    /// YubiKeys whose typed codes count: what those begin with, and the last use.
+    pub touches: Vec<(String, Option<i64>)>,
     pub asks: Asks,
     pub not_home: bool,
     /// May set up a first key or codes from here.
@@ -252,6 +250,19 @@ pub fn ways(l: &Look, w: &Ways, s: Option<Say>) -> Markup {
                     a.btn href="/codes" { @if w.codes_at.is_some() { (t("Set up again", "Configurar de nuevo")) } @else { (t("Set up", "Configurar")) } }
                 }
             } } }
+            section { h2 { (t("Codes a YubiKey types", "Códigos que escribe una YubiKey")) }
+                p.about { (t("Touch it wherever a code is asked for. Where you can, use it as a key instead: that also protects you from a false page.",
+                    "Tócala donde se pida un código. Si puedes, úsala mejor como llave: eso además te protege de una página falsa.")) }
+                ul.rows { @for (public, used) in &w.touches { li {
+                    div.what { strong { "YubiKey " (public) }
+                        span { @match used {
+                            Some(at) => { (t("Used on", "Usada el")) " " (day(l, *at)) }
+                            None => { (t("Not used yet", "Sin usar todavía")) }
+                        } } }
+                    div.do { (act(l, "/touch/remove", public, t("Remove", "Quitar"), "link bad")) }
+                } } }
+                a.btn href="/touch" { (t("Add a YubiKey", "Añadir una YubiKey")) }
+            }
             section { h2 { (t("Switching to this account", "Cambiar a esta cuenta")) }
                 @if w.always_key {
                     p.about { @if w.remember > 0 {
@@ -323,8 +334,8 @@ pub fn again(l: &Look, then: &str, password: bool, code: bool, key: bool, s: Opt
             @if code || password {
                 form method="post" action="/again" { (hidden(l, then))
                     @if code {
-                        label.field { (t("Code from your app", "Código de tu app"))
-                            input.code name="code" inputmode="numeric" maxlength="7" autocomplete="one-time-code" required; }
+                        label.field { (t("Code from your app or YubiKey", "Código de tu app o YubiKey"))
+                            input.code name="code" inputmode="numeric" maxlength="64" autocomplete="one-time-code" required; }
                     } @else {
                         label.field { (t("Password", "Contraseña"))
                             input name="password" type="password" autocomplete="current-password" maxlength="1024" required; }

@@ -446,8 +446,8 @@ pub fn prove(l: &Look, p: &Proving, say: Option<&str>) -> Markup {
             @if p.key && p.code { div.or { (t("or", "o")) } }
             @if p.code {
                 form method="post" action=(p.action) { (hidden(l, "")) (filled)
-                    label.field { (t("Code from your app", "Código de tu app"))
-                        input.code name="code" inputmode="numeric" maxlength="7" autocomplete="one-time-code" required; }
+                    label.field { (t("Code from your app or YubiKey", "Código de tu app o YubiKey"))
+                        input.code name="code" inputmode="numeric" maxlength="64" autocomplete="one-time-code" required; }
                     button.btn.full.main[!p.key] { (t("Continue", "Continuar")) }
                 }
             }

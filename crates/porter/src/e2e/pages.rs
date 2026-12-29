@@ -507,6 +507,64 @@ async fn names_email_and_codes() {
 }
 
 #[tokio::test]
+async fn a_yubikey_types_its_codes() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    assert_ne!(
+        b.see("/touch").await.status,
+        200,
+        "the password alone adds none from away"
+    );
+    p.sql("UPDATE people SET linked_at = unixepoch()").await;
+    assert!(b.see("/touch").await.body.contains("Private ID"));
+
+    let (private, key) = ("8792ebfe26cc", "ecde18dbe76fbd0c33330f1c354871db");
+    let secret = signin::touch::secret(private, key).unwrap();
+    let types = |plugged| signin::touch::for_tests("vvcccbdhtfgb", &secret, plugged, 1);
+    let form = |private: &'static str, code: String| {
+        [("private", private.to_string()), ("secret", key.into()), ("code", code)]
+    };
+    for (private, code) in [("87", types(1)), ("000000000000", types(1)), (private, "123456".into())] {
+        let f = form(private, code);
+        let f = f.each_ref().map(|(k, v)| (*k, &v[..]));
+        let g = b.send("/touch", "/touch", &f).await;
+        assert!(
+            g.status == 403 && !g.body.contains(key),
+            "and the secret is not on the page"
+        );
+    }
+    let f = form(private, types(1));
+    let f = f.each_ref().map(|(k, v)| (*k, &v[..]));
+    assert_eq!(b.send("/touch", "/touch", &f).await.to, "/password");
+    assert!(b.see("/password").await.body.contains("YubiKey vvcccbdhtfgb"));
+
+    // In another browser: now the password is not enough, and each code opens once.
+    let mut other = p.browser(AWAY);
+    other.sign_in("ana", "right password", "").await;
+    assert_eq!(other.see("/password").await.to, "/again?rd=/password");
+    let page = other.see("/again?rd=/password").await.body;
+    assert!(page.contains("name=\"code\"") && !page.contains("name=\"password\""));
+    assert_eq!(other.send("/again", "/again", &[("code", &types(1))]).await.status, 403);
+    assert_eq!(
+        other.send("/again", "/again", &[("code", &types(2))]).await.to,
+        "/password"
+    );
+    let mut thief = p.browser(AWAY);
+    thief.sign_in("ana", "right password", "").await;
+    assert_eq!(thief.send("/again", "/again", &[("code", &types(2))]).await.status, 403);
+    assert_eq!(
+        thief.send("/me", "/touch/remove", &[("id", "vvcccbdhtfgb")]).await.to,
+        "/again?rd=/password"
+    );
+    let gone = other
+        .send("/password", "/touch/remove", &[("id", "vvcccbdhtfgb")])
+        .await;
+    assert_eq!(gone.to, "/password");
+    assert!(!other.see("/password").await.body.contains("YubiKey vvcccbdhtfgb"));
+}
+
+#[tokio::test]
 async fn from_the_configuration_to_the_owner() {
     let mut cfg = example();
     cfg.people = vec![crate::config::Listed {

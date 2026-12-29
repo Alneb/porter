@@ -71,6 +71,10 @@ ul.rows > li { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .
 ul.rows > li.tiled { grid-template-columns: 2.5rem minmax(0, 1fr) auto; }
 ul.rows > li:hover { background: var(--hover); }
 .tile { width: 2.5rem; height: 2.5rem; display: grid; place-items: center; border-radius: var(--r); background: var(--tile); color: var(--muted); font-weight: 700; font-size: 1.1rem; }
+/* The whole row does what its button does; anything else in it stays above. */
+ul.rows > li.whole { position: relative; cursor: pointer; }
+li.whole .over::after { content: ""; position: absolute; inset: 0; }
+li.whole .do form:not(:has(.over)) { position: relative; z-index: 1; }
 .what { min-width: 0; overflow-wrap: anywhere; }
 .what > strong, .what > a { font-weight: 600; }
 .what > span { display: block; font-size: var(--sm); color: var(--muted); }

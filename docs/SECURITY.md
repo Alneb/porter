@@ -24,6 +24,8 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
    the same way, and apart for a device or address that signed in to the account before; a code made in the browser works all the same.
    A ban by address counts only what no other page can have made a visitor's browser do.
 8. App codes are counted per account too, also per day, and each works once (the last used step is stored in the same write).
+   So are the codes a YubiKey types (Yubico OTP): checked here with the key's secrets, no server of Yubico's is asked, and one used in an account is
+   used up in every account with that key. A false page can pass on either kind of code, though not a passkey.
 9. Few password hashes run at once, with a short queue, then 503: many tries must not use up the memory.
 
 ## Every change
@@ -70,7 +72,7 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 
 ## Secrets
 27. Passwords: argon2id. Session ids, links, tokens: 256 random bits, only hashes stored. Short codes: keyed hash.
-28. App-code secrets: encrypted with a key that is neither in the database nor in its backup. The signing key and the mail password are files,
+28. App-code and YubiKey secrets: encrypted with a key that is neither in the database nor in its backup. The signing key and the mail password are files,
     never in the database; your server keeps them as it keeps that key.
 29. Secrets have no `Debug`, and are wiped after use. Cookies, `Authorization` and query strings are never logged.
 30. Two cookies, both HttpOnly and Secure. `__Host-porter` reaches only porter's address, and porter's pages act on nothing else. The one all

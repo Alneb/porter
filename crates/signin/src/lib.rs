@@ -8,4 +8,5 @@ pub mod link;
 pub mod mailed;
 pub mod password;
 pub mod session;
+pub mod touch;
 pub mod tries;

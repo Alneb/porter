@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use signin::password::Checked;
 use signin::session::Cookies;
-use signin::{key, mailed, session, tries};
+use signin::{key, mailed, session, touch, tries};
 use store::{DAY, Kind, OptionalExtension, Transaction, params};
 use web::me::{self, Device, Say};
 use web::sign::{Asks, Sorry};
@@ -222,9 +222,9 @@ async fn ways(m: &Me, wrong: bool, say: Option<Say>) -> Answered {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
-        Ok((password_at, codes_at, sw))
+        Ok((password_at, codes_at, sw, touch::of(t, &person)?))
     });
-    let (password_at, codes_at, sw) = row.await?;
+    let (password_at, codes_at, sw, touches) = row.await?;
     let (ask, not_home) = sw.unwrap_or(("nothing".into(), true));
     let keys = m.keys.iter().map(|k| me::Key {
         id: k.id.clone(),
@@ -235,6 +235,7 @@ async fn ways(m: &Me, wrong: bool, say: Option<Say>) -> Answered {
         password_at,
         keys: keys.collect(),
         codes_at,
+        touches,
         asks: match &ask[..] {
             "pin" => Asks::Pin,
             "key" => Asks::Key,
@@ -425,6 +426,7 @@ pub fn then(rd: &str) -> &'static str {
         "/email/backup",
         "/about",
         "/codes",
+        "/touch",
         "/tokens/new",
         "/leave",
     ]

@@ -182,7 +182,8 @@ fn of_invite(a: &App, i: &Invite) -> Groups {
 fn shown(a: &App, t: &Transaction, p: people::Person, now: i64) -> Result<pages::Person> {
     let q = "SELECT invite IS NOT NULL FROM people WHERE id = ?1";
     let guest = t.query_row(q, [&p.id], |r| r.get(0))?;
-    let q = "SELECT EXISTS (SELECT 1 FROM keys WHERE person = ?1) OR EXISTS (SELECT 1 FROM codes WHERE person = ?1)";
+    let q = "SELECT EXISTS (SELECT 1 FROM keys WHERE person = ?1) OR EXISTS (SELECT 1 FROM codes WHERE person = ?1)
+             OR EXISTS (SELECT 1 FROM touches WHERE person = ?1)";
     let second = t.query_row(q, [&p.id], |r| r.get(0))?;
     let (given, eased) = (direct(a, &p.groups), eased(a, &p.groups));
     let owner = p.groups.owns(&a.cfg.owner_group);

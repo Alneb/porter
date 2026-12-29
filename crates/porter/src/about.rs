@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-//! "About you", changing the email, and setting up codes from an app.
+//! "About you", changing the email, and setting up codes from an app or a YubiKey.
 
 use anyhow::{Result, anyhow};
 use axum::extract::{Form, Query};
@@ -11,13 +11,14 @@ use people::backup::{self, Backup};
 use people::{No, Person};
 use qrcode::{Color, QrCode};
 use signin::link::Purpose;
-use signin::{code, session, tries};
+use signin::{code, session, touch as key_types, tries};
 use store::{Kind, Transaction, ring};
 use web::about as pages;
 use web::sign::{Sorry, sorry};
 
 use crate::act::Act;
 use crate::answer::{Answered, to, to_signin};
+use crate::enter::has_app;
 use crate::letters::Event;
 use crate::mailed::FOR_AN_APP;
 use crate::me::{Me, OPEN, SEND, prove_first};
@@ -314,7 +315,8 @@ fn place(m: &Me) -> String {
     format!("codes:new:{}", m.s.id)
 }
 
-fn codes_show(m: &Me, rd: &str, secret: &[u8], say: Option<&str>) -> Answered {
+async fn codes_show(m: &Me, rd: &str, secret: &[u8], say: Option<&str>) -> Answered {
+    let had = has_app(&m.v.app, &m.s.person).await?;
     let text = code::base32(secret);
     let app = &m.v.app;
     let host = app.cfg.origin.trim_start_matches("https://");
@@ -327,7 +329,7 @@ fn codes_show(m: &Me, rd: &str, secret: &[u8], say: Option<&str>) -> Answered {
     let sealed = URL_SAFE_NO_PAD.encode(app.seal.close(secret, &place(m))?);
     Ok(m.v.show(
         say.is_some(),
-        pages::codes(&m.v.look, rd, &text, &sealed, (qr.width(), &dark), m.code, say),
+        pages::codes(&m.v.look, rd, &text, &sealed, (qr.width(), &dark), had, say),
     ))
 }
 
@@ -342,7 +344,7 @@ pub async fn codes(m: Me, Query(q): Query<Asked>) -> Answered {
     }
     let mut secret = zeroize::Zeroizing::new([0u8; 20]);
     store::random(&mut secret[..])?;
-    codes_show(&m, &q.rd, &secret[..], None)
+    codes_show(&m, &q.rd, &secret[..], None).await
 }
 
 fn codes_page(rd: &str) -> String {
@@ -395,13 +397,13 @@ pub async fn codes_on(m: Me, Form(f): Form<Sent>) -> Answered {
         Ok(Some(c)) if f.rd.is_empty() => m.v.proved(&c, "/password"),
         Ok(Some(c)) => m.v.let_in(&c, &f.rd).await,
         Ok(None) => Ok(to("/signin")),
-        Err(Sorry::TooMany) => codes_show(&m, &f.rd, &secret, Some(sorry(&m.v.look, Sorry::TooMany))),
+        Err(Sorry::TooMany) => codes_show(&m, &f.rd, &secret, Some(sorry(&m.v.look, Sorry::TooMany))).await,
         Err(_) => {
             let say = m.v.look.lang.t(
                 "That is not the code. Is the phone's clock right?",
                 "Ese no es el código. ¿Está bien la hora del teléfono?",
             );
-            codes_show(&m, &f.rd, &secret, Some(say))
+            codes_show(&m, &f.rd, &secret, Some(say)).await
         }
     }
 }
@@ -417,6 +419,92 @@ pub async fn codes_off(m: Me, Form(f): Form<Sent>) -> Answered {
         if t.execute("DELETE FROM codes WHERE person = ?1", [&act.who])? == 1 {
             act.note(t, Kind::Ways, "removed codes from an app")?;
             act.warn(t, &act.who, Event::CodesGone)?;
+        }
+        Ok(())
+    };
+    a.store.change(work).await?;
+    Ok(to("/password"))
+}
+
+// ---- What a YubiKey types ----
+
+fn touch_show(m: &Me, say: Option<&str>) -> Answered {
+    Ok(m.v.show(say.is_some(), pages::touch(&m.v.look, say)))
+}
+
+pub async fn touch(m: Me) -> Answered {
+    if !m.fresh(OPEN) {
+        return Ok(prove_first("/touch"));
+    }
+    let m = m.at("/touch");
+    if let Some(r) = m.more_for("/touch").await? {
+        return Ok(r);
+    }
+    touch_show(&m, None)
+}
+
+/// On only after a right code, as with an app: secrets of another key would lock its person out.
+pub async fn touch_on(m: Me, Form(f): Form<Sent>) -> Answered {
+    let m = m.at("/touch");
+    let a = &m.v.app;
+    if !m.v.good(&f) || !m.fresh(SEND) {
+        return Ok(prove_first("/touch"));
+    }
+    if let Some(r) = m.more_for("/touch").await? {
+        return Ok(r);
+    }
+    let t = |en, es| m.v.look.lang.t(en, es);
+    let Some(secret) = key_types::secret(&f.private, &f.secret) else {
+        let say = t(
+            "The private ID has 12 characters and the secret key 32, only 0-9 and a-f.",
+            "El ID privado tiene 12 caracteres y la clave secreta 32, solo 0-9 y a-f.",
+        );
+        return touch_show(&m, Some(say));
+    };
+    let (act, main, app) = (m.v.act(), m.main.clone(), a.clone());
+    let done = a.store.change(move |t: &Transaction| {
+        act.still(t)?;
+        let (person, now) = (&act.who, act.now);
+        if !tries::take_short(t, person, now)? {
+            return Ok(Err(Sorry::TooMany));
+        }
+        let right = match key_types::typed(&f.code) {
+            Some(c) => key_types::add(t, &app.seal, person, &secret, &c, now)?,
+            None => false,
+        };
+        if !right {
+            return Ok(Err(Sorry::Code));
+        }
+        tries::clear_short(t, person)?;
+        act.note(t, Kind::Ways, "added a YubiKey's codes")?;
+        act.warn(t, person, Event::NewKey)?;
+        Ok(Ok(session::raise(t, &main, now)?))
+    });
+    match done.await? {
+        Ok(Some(c)) => m.v.proved(&c, "/password"),
+        Ok(None) => Ok(to("/signin")),
+        Err(Sorry::TooMany) => touch_show(&m, Some(sorry(&m.v.look, Sorry::TooMany))),
+        Err(_) => touch_show(
+            &m,
+            Some(t(
+                "That code does not come from a key with these secrets, or was used already. Touch it again, and check that they are of the same slot.",
+                "Ese código no sale de una llave con estos secretos, o ya se usó. Tócala otra vez y mira que sean de la misma ranura.",
+            )),
+        ),
+    }
+}
+
+pub async fn touch_off(m: Me, Form(f): Form<Sent>) -> Answered {
+    let a = &m.v.app;
+    if !m.v.good(&f) || !m.fresh(SEND) {
+        return Ok(prove_first("/password"));
+    }
+    let act = m.v.act();
+    let work = move |t: &Transaction| {
+        act.still(t)?;
+        if key_types::remove(t, &act.who, &f.id)? {
+            act.note(t, Kind::Ways, "removed a YubiKey's codes")?;
+            act.warn(t, &act.who, Event::KeyGone)?;
         }
         Ok(())
     };

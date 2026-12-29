@@ -134,7 +134,9 @@ pub async fn person(v: Visit, h: HeaderMap) -> Answered {
     let (true, Some(s)) = (visitor::from_an_app(&h, &a.cfg.origin), v.session.clone()) else {
         return Ok(refused(&v));
     };
-    let (code, keys) = enter::has(a, &s.person).await?;
+    let (_, keys) = enter::has(a, &s.person).await?;
+    // These apps ask for six digits.
+    let code = enter::has_app(a, &s.person).await?;
     let first = if keys.is_empty() { "totp" } else { "webauthn" };
     ok(
         &v,

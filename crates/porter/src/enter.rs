@@ -8,7 +8,7 @@ use axum::response::Response;
 use signin::key;
 use signin::password::Checked;
 use signin::session::{self, Cookies, Lasts};
-use signin::{code, tries};
+use signin::{code, touch, tries};
 use store::{Kind, OptionalExtension, Secret, Transaction, note, params, ring};
 use web::encode;
 use web::sign::{self, Sorry};
@@ -274,13 +274,22 @@ pub async fn signin_key(v: Visit, Form(f): Form<Sent>) -> Answered {
     }
 }
 
-/// Which second factors somebody has.
+/// Codes from an app: not those a YubiKey types.
+pub async fn has_app(a: &Shared, person: &str) -> Result<bool> {
+    let person = person.to_string();
+    let q = "SELECT EXISTS (SELECT 1 FROM codes WHERE person = ?1)";
+    a.store
+        .change(move |t| Ok(t.query_row(q, [&person], |r| r.get(0))?))
+        .await
+}
+
+/// Which second factors somebody has: something that gives codes, and keys.
 pub async fn has(a: &Shared, person: &str) -> Result<(bool, Vec<key::Key>)> {
     let person = person.to_string();
     let work = move |t: &Transaction| {
-        let q = "SELECT count(*) FROM codes WHERE person = ?1";
-        let code: i64 = t.query_row(q, [&person], |r| r.get(0))?;
-        Ok((code > 0, key::of(t, &person)?))
+        let q =
+            "SELECT EXISTS (SELECT 1 FROM codes WHERE person = ?1) OR EXISTS (SELECT 1 FROM touches WHERE person = ?1)";
+        Ok((t.query_row(q, [&person], |r| r.get(0))?, key::of(t, &person)?))
     };
     a.store.change(work).await
 }
@@ -308,7 +317,7 @@ pub async fn raised(v: &Visit, c: Option<Cookies>, rd: &str) -> Answered {
     }
 }
 
-/// A code from an app: counted, checked, used up and noted.
+/// A code from an app or a YubiKey: counted, checked, used up and noted.
 pub fn code_right(
     a: &App,
     t: &Transaction,
@@ -321,13 +330,18 @@ pub fn code_right(
         blocked(t, now, person, "too many wrong codes, after the right password", place)?;
         return Ok(Err(Sorry::TooMany));
     }
-    let q = "SELECT secret FROM codes WHERE person = ?1";
-    let sealed: Option<Vec<u8>> = t.query_row(q, [person], |r| r.get(0)).optional()?;
-    let Some(sealed) = sealed else {
-        return Ok(Err(Sorry::Code));
+    let right = if let Some(c) = touch::typed(typed) {
+        touch::take(t, &a.seal, person, &c, now)?
+    } else {
+        let q = "SELECT secret FROM codes WHERE person = ?1";
+        let sealed: Option<Vec<u8>> = t.query_row(q, [person], |r| r.get(0)).optional()?;
+        let Some(sealed) = sealed else {
+            return Ok(Err(Sorry::Code));
+        };
+        let secret = a.seal.open(&sealed, &code::place(person))?;
+        code::take(t, person, &secret, typed, now)?
     };
-    let secret = a.seal.open(&sealed, &code::place(person))?;
-    if !code::take(t, person, &secret, typed, now)? {
+    if !right {
         refused(place, "wrong code");
         note(t, now, person, Kind::Refused, "wrong code", place)?;
         return Ok(Err(Sorry::Code));

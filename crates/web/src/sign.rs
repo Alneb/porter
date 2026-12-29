@@ -99,9 +99,9 @@ pub fn second(l: &Look, rd: &str, code: bool, key: bool, say: Option<Sorry>) -> 
             @if code {
                 form method="post" action="/second/code" {
                     (hidden(l, rd))
-                    label.field { (t("Code from your app", "Código de tu app"))
-                        input.code name="code" inputmode="numeric" maxlength="7" autocomplete="one-time-code" required autofocus;
-                        small { (t("The six digits your authenticator app shows now.", "Los seis números que muestra ahora tu app de códigos.")) } }
+                    label.field { (t("Code from your app or YubiKey", "Código de tu app o YubiKey"))
+                        input.code name="code" inputmode="numeric" maxlength="64" autocomplete="one-time-code" required autofocus;
+                        small { (t("The six digits your authenticator app shows now, or touch your YubiKey.", "Los seis números que muestra ahora tu app de códigos, o toca tu YubiKey.")) } }
                     button.btn.main.full { (t("Continue", "Continuar")) }
                 }
             }
@@ -155,6 +155,7 @@ pub fn accounts(l: &Look, rd: &str, all: &[Account]) -> Markup {
         Asks::Pin => t("Asks for its PIN", "Pide su PIN").into(),
         Asks::Key => t("Asks for its key", "Pide su llave").into(),
     };
+    let to = |a: &Account| format!("{} {}", t("Switch to", "Cambiar a"), a.name);
     page(
         l,
         Width::Wide,
@@ -163,7 +164,7 @@ pub fn accounts(l: &Look, rd: &str, all: &[Account]) -> Markup {
             h1 { (t("Switch account", "Cambiar de cuenta")) }
             section { ul.rows {
                 @for a in all {
-                    li.tiled {
+                    li.tiled.whole[!a.in_use] {
                         span.tile aria-hidden="true" { (initial(&a.name)) }
                         div.what { strong { (a.name) }
                             @if a.in_use { span.state { (t("in use", "en uso")) } }
@@ -174,9 +175,9 @@ pub fn accounts(l: &Look, rd: &str, all: &[Account]) -> Markup {
                             @if !a.in_use {
                                 @if a.asks == Asks::Nothing {
                                     form method="post" action="/accounts/switch" { (hidden(l, rd)) input type="hidden" name="id" value=(a.id);
-                                        button.btn { (t("Switch", "Cambiar")) } }
+                                        button.btn.over aria-label=(to(a)) { (t("Switch", "Cambiar")) } }
                                 } @else {
-                                    a.btn href=(format!("/accounts/prove?id={}&rd={}", a.id, encode(rd))) { (t("Switch", "Cambiar")) }
+                                    a.btn.over aria-label=(to(a)) href=(format!("/accounts/prove?id={}&rd={}", a.id, encode(rd))) { (t("Switch", "Cambiar")) }
                                 }
                             }
                         }

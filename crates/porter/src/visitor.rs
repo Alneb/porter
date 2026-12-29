@@ -229,6 +229,8 @@ pub struct Sent {
     pub wait: String,
     pub known_as: String,
     pub how: String,
+    pub private: Zeroizing<String>,
+    pub secret: Zeroizing<String>,
     /// Boxes called `gives:GROUP` and `one:GROUP`.
     #[serde(flatten)]
     pub rest: std::collections::HashMap<String, String>,

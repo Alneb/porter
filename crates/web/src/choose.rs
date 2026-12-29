@@ -86,7 +86,7 @@ pub fn prove(l: &Look, app: &str, ask: &str, c: &Choice, say: Option<Sorry>) -> 
         html! { form method="post" action="/app" {
             (hidden(l, ask)) input type="hidden" name="id" value=(c.id);
             label.field { (label)
-                @if code { input.code name=(name) inputmode="numeric" maxlength="7" autocomplete="one-time-code" required autofocus; }
+                @if code { input.code name=(name) inputmode="numeric" maxlength="64" autocomplete="one-time-code" required autofocus; }
                 @else { input name=(name) type="password" autocomplete="off" maxlength="64" required autofocus; } }
             button.btn.main.full { (t("Continue", "Continuar")) }
         } }
@@ -100,7 +100,7 @@ pub fn prove(l: &Look, app: &str, ask: &str, c: &Choice, say: Option<Sorry>) -> 
             p.lead { (t("to sign in to", "para entrar en")) " " strong { (app) } " " (t("as", "como")) " " strong { (c.name) } }
             (bad(say.map(|s| sorry(l, s))))
             @if pin { (form("pin", "PIN", false)) }
-            @if code { (form("code", t("Code from your app", "Código de tu app"), true)) }
+            @if code { (form("code", t("Code from your app or YubiKey", "Código de tu app o YubiKey"), true)) }
             @if code && key { div.or { (t("or", "o")) } }
             @if key { (key_form(l, &format!("/app/key?id={}", c.id), &format!("/app/key/ask?id={}", c.id), ask, t("Use a security key", "Usar una llave de seguridad"), !code)) }
             @if !pin && !code && !key { p { (t("This account has no key or codes yet, and this app asks for one.", "Esta cuenta aún no tiene llave ni códigos, y esta app los pide.")) }

@@ -20,6 +20,7 @@ signin = { path = "crates/signin" }
 store = { path = "crates/store" }
 tokens = { path = "crates/tokens" }
 web = { path = "crates/web" }
+aes = "0.9"
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "form", "json", "query"] }

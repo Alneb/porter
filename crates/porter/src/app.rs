@@ -329,6 +329,8 @@ pub fn router(app: Shared) -> Router {
         .route("/email/backup/remove", post(about::backup_remove))
         .route("/codes", get(about::codes).post(about::codes_on))
         .route("/codes/remove", post(about::codes_off))
+        .route("/touch", get(about::touch).post(about::touch_on))
+        .route("/touch/remove", post(about::touch_off))
         .route("/people/about", get(about::theirs).post(about::theirs_save))
         .route("/people/email", get(about::their_email).post(about::their_email_save))
         .route("/lost", get(links::lost_page).post(links::lost))

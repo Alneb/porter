@@ -189,3 +189,33 @@ pub fn codes(
         },
     )
 }
+
+/// A YubiKey's own secrets, and a code to show they are its.
+pub fn touch(l: &Look, say: Option<&str>) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let title = t("Codes a YubiKey types", "Códigos que escribe una YubiKey");
+    let field = |name: &str, label: &str, long: &str| {
+        html! { label.field { (label) input.mono name=(name) maxlength=(long) autocomplete="off" autocapitalize="off" spellcheck="false" required; } }
+    };
+    page(
+        l,
+        Width::One,
+        title,
+        html! {
+            h1 { (title) }
+            p.lead { (t("Porter checks them itself, so it needs the two secrets that were written to the key.",
+                "Porter los comprueba por sí mismo, así que necesita los dos secretos que se escribieron en la llave.")) }
+            (bad(say))
+            form method="post" action="/touch" { (hidden(l, ""))
+                (field("private", t("Private ID", "ID privado"), "24"))
+                (field("secret", t("Secret key", "Clave secreta"), "64"))
+                label.field { (t("Now touch the key here", "Ahora toca la llave aquí"))
+                    input.code name="code" maxlength="64" autocomplete="off" autocapitalize="off" spellcheck="false" required; }
+                button.btn.main.full { (t("Turn on", "Activar")) } }
+            p.muted { (t("You do not have them? This writes new ones to the long touch and shows them. What was there before stops working:",
+                "¿No los tienes? Esto escribe unos nuevos en el toque largo y los muestra. Lo que hubiera antes deja de servir:")) }
+            p { span.mono { "ykman otp yubiotp 2 --serial-public-id --generate-private-id --generate-key" } }
+            div.end-links { a href="/password" { (t("Back", "Volver")) } }
+        },
+    )
+}

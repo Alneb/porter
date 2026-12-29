@@ -261,6 +261,7 @@ fn end(t: &Transaction, id: &str, how: Option<How>, now: i64) -> Result<()> {
     t.execute("DELETE FROM groups WHERE person = ?1", [id])?;
     t.execute("DELETE FROM keys WHERE person = ?1", [id])?;
     t.execute("DELETE FROM codes WHERE person = ?1", [id])?;
+    t.execute("DELETE FROM touches WHERE person = ?1", [id])?;
     Ok(())
 }
 
@@ -304,6 +305,7 @@ pub fn recover(t: &Transaction, code: &str, place: &str, now: i64) -> Result<Str
         return Err(No::Person.into());
     }
     t.execute("DELETE FROM codes WHERE person = ?1", [&l.about])?;
+    t.execute("DELETE FROM touches WHERE person = ?1", [&l.about])?;
     t.execute("DELETE FROM keys WHERE person = ?1", [&l.about])?;
     t.execute("UPDATE people SET linked_at = ?2 WHERE id = ?1", params![l.about, now])?;
     t.execute("DELETE FROM tokens WHERE person = ?1", [&l.about])?;
