@@ -250,6 +250,32 @@ pub fn warning(e: Event<'_>, l: Lang, name: &str, place: &str, site: Site<'_>) -
     draft.letter(l, site)
 }
 
+/// A code to type into the page that asked for it.
+pub fn code(l: Lang, name: &str, code: &str, place: &str, site: Site<'_>) -> Letter {
+    let draft = Draft {
+        title: l.t("Your code", "Tu código").into(),
+        say: l
+            .t(
+                "Type this code into the page that asked for it. It works for 15 minutes. Give it to nobody.",
+                "Escribe este código en la página que lo pidió. Sirve durante 15 minutos. No se lo des a nadie.",
+            )
+            .into(),
+        facts: vec![
+            (l.t("Code", "Código"), code),
+            (l.t("Account", "Cuenta"), name),
+            (l.t("From the address", "Desde la dirección"), place),
+        ],
+        ask: l.t(
+            "Not you? Then somebody knows your password. Change it now:",
+            "¿No eres tú? Entonces alguien sabe tu contraseña. Cámbiala ya:",
+        ),
+        button: l.t("Change my password", "Cambiar mi contraseña"),
+        link: &format!("{}/password", site.origin),
+        small: Vec::new(),
+    };
+    draft.letter(l, site)
+}
+
 /// `who`: the account it is about. An invite has a letter of its own.
 pub fn with_link(p: Purpose, l: Lang, who: &str, site: Site<'_>, link: &str) -> Letter {
     let at = site.domain;
@@ -397,6 +423,7 @@ mod tests {
         ];
         let mut all: Vec<_> = to.map(|p| with_link(p, l, "ana", SITE, link)).into();
         all.push(invite(l, "bob", Some(7), SITE, link));
+        all.push(code(l, "ana", "01234567", "203.0.113.7", SITE));
         all.push(warning(Event::NewPassword, l, "ana", "203.0.113.7", SITE));
         all.push(warning(Event::InApp("Films"), l, "ana", "203.0.113.7", SITE));
         all

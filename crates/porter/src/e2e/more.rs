@@ -512,14 +512,115 @@ async fn a_backup_email() {
     let page = b.see("/about").await.body;
     assert!(!page.contains("ana@else.example") && page.contains("bob@example.net"));
 
-    // From away, with only a password: no.
+    // From away, with only a password: not without a code from the mailbox.
     let mut away = p.browser(AWAY);
     away.sign_in("ana", "right password", "").await;
-    assert_eq!(away.see(at).await.status, 403);
+    assert_eq!(away.see(at).await.to, "/mailed?rd=/email/backup");
     let sent = away.send("/about", at, &[("email", "thief@example.org")]).await;
-    assert_eq!(sent.status, 403);
+    assert_eq!(sent.to, "/mailed?rd=/email/backup");
     away.send("/about", "/email/backup/remove", &[("email", "bob@example.net")])
         .await;
     let page = b.see("/about").await.body;
     assert!(!page.contains("thief@example.org") && page.contains("bob@example.net"));
+}
+
+/// Whoever has only a password needs their mailbox too, to change the address or set up a second factor from away.
+#[tokio::test]
+async fn a_code_from_the_mailbox() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let at = "/mailed?rd=/email";
+    assert_eq!(b.see("/email").await.to, at);
+    assert_eq!(b.see("/codes").await.to, "/mailed?rd=/codes");
+    let before = p.letters().await.len();
+    let form = [("email", "new@example.org")];
+    assert_eq!(b.send("/me", "/email", &form).await.to, at);
+    assert_eq!(p.letters().await.len(), before, "nothing was sent to the new one");
+
+    assert_eq!(b.send(at, "/mailed", &[("rd", "/email")]).await.status, 200);
+    let letter = p.letters().await.pop().unwrap();
+    assert_eq!(letter.to, "ana@example.net");
+    let digits = |w: &&str| w.len() == 8 && w.bytes().all(|c| c.is_ascii_digit());
+    let code = letter.text.split_whitespace().find(digits).unwrap().to_string();
+    let wrong = if code == "00000000" { "00000001" } else { "00000000" };
+    let g = b.send(at, "/mailed", &[("rd", "/email"), ("code", wrong)]).await;
+    assert_eq!(g.status, 403);
+
+    // Good in the session that asked, and once.
+    let mut other = p.browser(AWAY);
+    other.sign_in("ana", "right password", "").await;
+    let right = [("rd", "/email"), ("code", &code[..])];
+    assert_eq!(other.send(at, "/mailed", &right).await.status, 403);
+    assert_eq!(b.send(at, "/mailed", &right).await.to, "/email");
+    assert_eq!(b.send(at, "/mailed", &right).await.status, 403);
+    assert_eq!(b.send("/email", "/email", &form).await.status, 200);
+    assert_eq!(p.letters().await.last().unwrap().to, "new@example.org");
+    assert_eq!(b.see("/codes").await.status, 200);
+    assert_eq!(other.see("/codes").await.to, "/mailed?rd=/codes");
+    p.sql("UPDATE mailed SET given = given - 900").await;
+    assert_eq!(
+        b.see("/codes").await.to,
+        "/mailed?rd=/codes",
+        "for a quarter of an hour"
+    );
+}
+
+/// Nobody to ask: their password is all they have.
+#[tokio::test]
+async fn a_first_address_takes_only_the_password() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email = NULL").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let form = [("email", "new@example.org")];
+    assert_eq!(b.send("/email", "/email", &form).await.status, 200);
+    assert_eq!(p.letters().await.last().unwrap().to, "new@example.org");
+    assert_eq!(b.see("/codes").await.status, 403);
+    let rung = |t: &store::Transaction| {
+        let q = "SELECT count(*) FROM log WHERE ring AND what LIKE 'gave a first email%'";
+        Ok(t.query_row(q, [], |r| r.get::<_, i64>(0))?)
+    };
+    assert_eq!(p.app.store.change(rung).await.unwrap(), 1, "the owner hears of it");
+}
+
+/// Sent to set up codes by an app: after the code from the mailbox they are still on the way there.
+#[tokio::test]
+async fn the_app_is_not_lost_on_the_way() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let page = format!("/codes?rd={}", encode(ROUTER));
+    let at = b.see(&page).await.to;
+    assert_eq!(at, format!("/mailed?rd={}", encode(&page)));
+    b.send(&at, "/mailed", &[("rd", &page)]).await;
+    let letter = p.letters().await.pop().unwrap();
+    let digits = |w: &&str| w.len() == 8 && w.bytes().all(|c| c.is_ascii_digit());
+    let code = letter.text.split_whitespace().find(digits).unwrap().to_string();
+    let g = b.send(&at, "/mailed", &[("rd", &page), ("code", &code)]).await;
+    assert_eq!(g.to, page);
+    assert!(b.see(&page).await.body.contains(ROUTER));
+}
+
+/// Without mail there is no way to confirm a new address: the password alone must not take the confirmed one away.
+#[tokio::test]
+async fn an_address_where_no_mail_is_sent() {
+    let p = porter_with(crate::config::Config {
+        mail: None,
+        ..example()
+    })
+    .await;
+    p.sql("UPDATE people SET email_ok = 1").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    assert_eq!(b.see("/email").await.status, 403);
+    assert_eq!(
+        b.send("/me", "/email", &[("email", "thief@example.org")]).await.status,
+        403
+    );
+    let mut home = p.browser(HOME);
+    home.sign_in("ana", "right password", "").await;
+    assert_eq!(home.see("/email").await.status, 200);
 }

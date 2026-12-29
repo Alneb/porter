@@ -20,6 +20,7 @@ mod inside;
 mod letters;
 mod links;
 mod mail;
+mod mailed;
 mod me;
 mod openid;
 mod owner;

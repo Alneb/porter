@@ -244,6 +244,27 @@ impl Sent {
         self.boxes("one:")
     }
 
+    /// All that an owner's form was filled in with, to be sent once more.
+    pub fn filled(&self) -> Vec<(String, String)> {
+        let own = [
+            ("id", &self.id),
+            ("name", &self.name),
+            ("email", &self.email),
+            ("places", &self.places),
+            ("days", &self.days),
+            ("until", &self.until),
+            ("wait", &self.wait),
+            ("known_as", &self.known_as),
+            ("how", &self.how),
+        ];
+        let own = own.into_iter().filter(|(_, v)| !v.is_empty());
+        let mut all: Vec<_> = own.map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let boxes = self.gives().into_iter().map(|g| format!("gives:{g}"));
+        let boxes = boxes.chain(self.eased().into_iter().map(|g| format!("one:{g}")));
+        all.extend(boxes.map(|b| (b, "1".to_string())));
+        all
+    }
+
     fn boxes(&self, called: &str) -> Vec<String> {
         let all = self.rest.keys().filter_map(|k| k.strip_prefix(called));
         let mut all: Vec<_> = all.map(String::from).collect();

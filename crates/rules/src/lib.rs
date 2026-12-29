@@ -242,10 +242,20 @@ impl Rules {
         all.any(|u| u.eq_ignore_ascii_case(name))
     }
 
-    /// Whether a rule for this group asks for both factors.
-    pub fn both(&self, group: &str) -> bool {
+    /// Whether a rule for this group asks for both factors, somewhere else than only at these sites.
+    pub fn both(&self, group: &str, but: &[&str]) -> bool {
+        let there = |r: &Rule| {
+            let one = |d: &DomainPat| matches!(d, DomainPat::Exact(d) if but.contains(&&d[..]));
+            !r.domains.is_empty() && r.domains.iter().all(one)
+        };
         let mut all = self.rules.iter();
-        all.any(|r| r.policy == Policy::TwoFactor && r.is_for(group))
+        all.any(|r| r.policy == Policy::TwoFactor && r.is_for(group) && !there(r))
+    }
+
+    /// Whether a rule for this group opens something at this site.
+    pub fn reaches(&self, group: &str, host: &str) -> bool {
+        let mut all = self.rules.iter();
+        all.any(|r| r.policy != Policy::Deny && r.is_for(group) && r.domains.iter().any(|d| d.matches(host)))
     }
 
     /// What to do with a request by somebody who has proved this much.

@@ -4,6 +4,7 @@ A tool, not a landing page. Ink on paper, thin rules, 3px corners, one link blue
 shadows, pills, gradients or uppercase. One stylesheet, `crates/web/src/style.css`; every colour is a `light-dark()` pair.
 
 - One main button per page, in ink. Other actions have a border; small ones are links; ending or removing is red.
+- The list of people says who has no confirmed email and who has no second factor: in red beside the name if something of theirs asks for one, as a plain fact otherwise.
 - Two places: **My account** (password and keys, devices, app tokens, signing out everywhere, and for guests deleting it) and, for the owner, **People** (waiting, members, guests,
   open invites, what happened lately). Switching account is beside the name in the corner. Guests have no menu, only their account.
 - Every other page has the way back above its title.

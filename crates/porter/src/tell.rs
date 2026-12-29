@@ -77,12 +77,13 @@ pub async fn ring(app: &App) -> Result<bool> {
     let Some(l) = app.store.change(waiting).await?.pop() else {
         return Ok(false);
     };
+    // The phone shows the title first: what happened. A body is never empty: a notifier may fill in one of its own.
     let from = if l.place.is_empty() {
-        String::new()
+        "In porter".to_owned()
     } else {
-        format!(", from {}", l.place)
+        format!("From {}", l.place)
     };
-    n.deliver("porter", &format!("{}: {}{from}", l.who, l.what)).await?;
+    n.deliver(&format!("{}: {}", l.who, l.what), &from).await?;
     let done = move |t: &Transaction| Ok(t.execute("UPDATE log SET told = 2 WHERE id = ?1", [l.id])?);
     app.store.change(done).await?;
     Ok(true)

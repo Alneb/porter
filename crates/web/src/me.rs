@@ -62,8 +62,8 @@ fn back(l: &Look, href: &str) -> Markup {
     back_to(href, l.lang.t("My account", "Mi cuenta"))
 }
 
-/// `guest`: may delete their own account.
-pub fn hub(l: &Look, keys: usize, codes: bool, sessions: usize, guest: bool) -> Markup {
+/// `guest`: may delete their own account. `tokens`: may have app tokens.
+pub fn hub(l: &Look, keys: usize, codes: bool, sessions: usize, guest: bool, tokens: bool) -> Markup {
     let t = |en, es| l.lang.t(en, es);
     let ways = match (keys, codes) {
         (0, false) => t("Password", "Contraseña").to_string(),
@@ -90,7 +90,7 @@ pub fn hub(l: &Look, keys: usize, codes: bool, sessions: usize, guest: bool) -> 
             section { ul.rows.go {
                 li { a href="/about" { strong { (t("About you", "Sobre ti")) } span { (t("Your name, email and what apps are told", "Tu nombre, tu correo y lo que saben las apps")) } } }
                 li { a href="/password" { strong { (t("Password and keys", "Contraseña y llaves")) } span { (ways) } } }
-                li { a href="/tokens" { strong { (t("App tokens", "Claves de apps")) } span { (t("For apps that cannot open the sign-in page", "Para apps que no pueden abrir la página de acceso")) } } }
+                @if tokens { li { a href="/tokens" { strong { (t("App tokens", "Claves de apps")) } span { (t("For apps that cannot open the sign-in page", "Para apps que no pueden abrir la página de acceso")) } } } }
                 li { a href="/devices" { strong { (t("Devices", "Dispositivos")) }
                     span { (t("Signed in now:", "Con sesión ahora:")) " " (sessions) } } }
             } }
@@ -173,6 +173,8 @@ pub struct Ways {
     pub not_home: bool,
     /// May set up a first key or codes from here.
     pub may_add: bool,
+    /// Or else after a code from their mailbox.
+    pub by_mail: bool,
     /// Set in the server's configuration, so not a choice here.
     pub always_key: bool,
     /// Seconds a key counts for when switching here.
@@ -235,8 +237,9 @@ pub fn ways(l: &Look, w: &Ways, s: Option<Say>) -> Markup {
                     div.do { a.link href=(format!("/keys/name?id={}", k.id)) { (t("Rename", "Renombrar")) } (act(l, "/keys/remove", &k.id, t("Remove", "Quitar"), "link bad")) }
                 } } }
                 @if w.may_add { (key_form(l, "/keys/add", "/keys/add/ask", "", t("Add a key", "Añadir llave"), false)) }
-                @else { p.about { (t("The first key or code is set up at home, or within a day of choosing the password with a link.",
-                    "La primera llave o el primer código se configura en casa, o en el día en que eliges la contraseña con un enlace.")) } }
+                @else if w.by_mail { a.btn href="/mailed?rd=/password" { (t("Add a key", "Añadir llave")) } }
+                @else { p.about { (t("To set up a first key or code away from home, confirm your email first, under \"About you\".",
+                    "Para configurar la primera llave o el primer código fuera de casa, confirma antes tu correo en «Sobre ti».")) } }
             }
             section { h2 { (t("Codes from an app", "Códigos de una app")) } ul.rows { li {
                 div.what { strong { (t("Authenticator app", "App de códigos")) }
@@ -328,6 +331,35 @@ pub fn again(l: &Look, then: &str, password: bool, code: bool, key: bool, s: Opt
                     }
                     button.btn.full.main[!key] { (t("Continue", "Continuar")) }
                 }
+            }
+            div.end-links { a href="/me" { (t("Back", "Volver")) } }
+        },
+    )
+}
+
+/// A code from the mailbox, for whoever has only a password. `sent`: one is on its way.
+pub fn mailed(l: &Look, then: &str, sent: bool, say: Option<&str>) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let title = t("A code by mail", "Un código por correo");
+    page(
+        l,
+        Width::One,
+        title,
+        html! {
+            h1 { (title) }
+            (bad(say))
+            @if sent {
+                p.lead { (t("A code is on its way to your email. It works for 15 minutes.", "Un código va de camino a tu correo. Sirve durante 15 minutos.")) }
+                form method="post" action="/mailed" { (hidden(l, then))
+                    label.field { (t("Code", "Código"))
+                        input.code name="code" inputmode="numeric" maxlength="12" autocomplete="one-time-code" required; }
+                    button.btn.full.main { (t("Continue", "Continuar")) }
+                }
+                form method="post" action="/mailed" { (hidden(l, then)) button.btn.full { (t("Send another", "Enviar otro")) } }
+            } @else {
+                p.lead { (t("Your password alone is not enough for this. We send a code to your confirmed email.",
+                    "Para esto no basta la contraseña. Enviamos un código a tu correo confirmado.")) }
+                form method="post" action="/mailed" { (hidden(l, then)) button.btn.full.main { (t("Send the code", "Enviar el código")) } }
             }
             div.end-links { a href="/me" { (t("Back", "Volver")) } }
         },

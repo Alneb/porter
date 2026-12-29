@@ -6,13 +6,14 @@ use std::collections::BTreeSet;
 use anyhow::{Context, Result};
 use axum::extract::{Form, FromRequestParts, Query};
 use axum::http::StatusCode;
+use axum::http::header::SET_COOKIE;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use people::gone::{self, Gone, How};
 use people::invite::{self, Invite, New};
 use people::{By, No, State};
 use signin::link::Purpose;
-use signin::session;
+use signin::session::{self, Session};
 use store::groups::{Given, Groups};
 use store::{DAY, Kind, Transaction, note, params};
 use web::Tab;
@@ -22,7 +23,9 @@ use web::sign::{self, Sorry, sorry};
 use crate::act::{Act, address, new_link};
 use crate::answer::{Answered, Broke, to};
 use crate::app::{App, Shared};
+use crate::enter::{has, second_by_code, second_by_key};
 use crate::letters::{self, Letter};
+use crate::me::OPEN;
 use crate::tell;
 use crate::visitor::{Asked, Sent, Visit};
 
@@ -61,6 +64,81 @@ impl FromRequestParts<Shared> for Owner {
     }
 }
 
+/// What asks for the key or a code again, unless the last one was minutes ago: an open browser must not be enough
+/// for it (4). The address its form goes to, and what it does.
+pub struct Step(pub &'static str, pub &'static str, pub &'static str);
+
+/// Does `work` with a form, after a fresh second factor. The page that asks for one carries the form along and sends it
+/// here again with the proof in it: nothing has to be filled in twice, and nobody is led anywhere.
+pub async fn surely<F, W>(mut v: Visit, mut f: Sent, step: Step, back: &str, work: F) -> Answered
+where
+    F: FnOnce(Visit, Sent) -> W,
+    W: Future<Output = Answered>,
+{
+    let Some(s) = v.session.clone() else {
+        return Ok(to("/signin"));
+    };
+    // An old form does nothing, and `work` knows what to say then.
+    if lately(&s, v.now) || !v.good(&f) {
+        return work(v, f).await;
+    }
+    let (code, keys) = has(&v.app, &s.person).await?;
+    if !code && keys.is_empty() {
+        // Taken away since this session gave it: there they set up another.
+        return Ok(to("/password"));
+    }
+    let got = if !f.answer.is_empty() {
+        second_by_key(&v, &f.prompt, &f.answer).await?.map_err(Some)
+    } else if !f.code.is_empty() {
+        second_by_code(&v, std::mem::take(&mut f.code)).await?.map_err(Some)
+    } else {
+        Err(None)
+    };
+    let cookies = match got {
+        Ok(Some(c)) => c,
+        Ok(None) => return Ok(to("/signin")),
+        Err(say) => {
+            let v = v.at(back);
+            let page = pages::prove(
+                &v.look,
+                &pages::Proving {
+                    action: step.0,
+                    what: v.look.lang.t(step.1, step.2),
+                    filled: &f.filled(),
+                    back,
+                    code,
+                    key: !keys.is_empty(),
+                },
+                say.map(|s| sorry(&v.look, s)),
+            );
+            return Ok(v.show(say.is_some(), page));
+        }
+    };
+    // From here on with what the proof gave: the old cookies are used up.
+    let s = v.session_of(&cookies).await?;
+    let mut new = StatusCode::OK.into_response();
+    v.cookies(&mut new, &cookies);
+    v.look.token = v.app.tokens.make(&v.browser, &s.id);
+    f.token.clone_from(&v.look.token);
+    v.main = Some(cookies.main.expose().to_string());
+    v.session = Some(s);
+    // Whatever comes of it, the browser gets its new cookies, or it would be signed out.
+    let mut r = work(v, f).await.unwrap_or_else(IntoResponse::into_response);
+    for c in new.headers().get_all(SET_COOKIE) {
+        r.headers_mut().append(SET_COOKIE, c.clone());
+    }
+    Ok(r)
+}
+
+/// Only the second factor counts: the password alone may be somebody else's.
+fn lately(s: &Session, now: i64) -> bool {
+    let only = |at| Session {
+        first_at: at,
+        ..s.clone()
+    };
+    s.second_at.is_some_and(|at| only(at).fresh(now, OPEN))
+}
+
 /// What the pages say beside a group: "Music: library".
 fn name_of(a: &App, group: &str) -> String {
     let Some(g) = a.cfg.gives.iter().find(|g| g.group == group) else {
@@ -73,9 +151,9 @@ fn name_of(a: &App, group: &str) -> String {
     }
 }
 
-/// Of these, those that would ask for both factors.
+/// Of these, those where something would ask for both factors otherwise.
 fn eased(a: &App, groups: &Groups) -> Vec<String> {
-    let there = |g: &&String| a.both(g) && a.groups.outermost(&all_given(groups)).contains(*g);
+    let there = |g: &&String| a.may_ease(g) && a.groups.outermost(&all_given(groups)).contains(*g);
     groups.eased().iter().filter(there).cloned().collect()
 }
 
@@ -104,14 +182,22 @@ fn of_invite(a: &App, i: &Invite) -> Groups {
 fn shown(a: &App, t: &Transaction, p: people::Person, now: i64) -> Result<pages::Person> {
     let q = "SELECT invite IS NOT NULL FROM people WHERE id = ?1";
     let guest = t.query_row(q, [&p.id], |r| r.get(0))?;
+    let q = "SELECT EXISTS (SELECT 1 FROM keys WHERE person = ?1) OR EXISTS (SELECT 1 FROM codes WHERE person = ?1)";
+    let second = t.query_row(q, [&p.id], |r| r.get(0))?;
+    let (given, eased) = (direct(a, &p.groups), eased(a, &p.groups));
+    let owner = p.groups.owns(&a.cfg.owner_group);
     Ok(pages::Person {
-        given: direct(a, &p.groups),
-        eased: eased(a, &p.groups),
+        second,
+        needs_second: owner
+            || given.iter().any(|g| a.may_ease(g) && !eased.contains(g))
+            || p.groups.that_open().iter().any(|g| !a.always_both(g).is_empty()),
+        given,
+        eased,
         known_as: p.known_as,
         sessions: session::of(t, &p.id, now)?.len(),
         guest,
         may_go: !p.configured,
-        owner: p.groups.owns(&a.cfg.owner_group),
+        owner,
         id: p.id,
         name: p.name,
         email: p.email,
@@ -298,7 +384,8 @@ fn tiles<'a>(a: &'a App, has: &'a Groups, ticks: &Ticks) -> Vec<pages::Group<'a>
             inside: in_one_of(g, &on),
             holds,
             has,
-            easy: a.both(g).then(|| ticks.eased.iter().any(|e| e == g)),
+            always: a.always_both(g),
+            easy: a.may_ease(g).then(|| ticks.eased.iter().any(|e| e == g)),
         }
     };
     listed.iter().chain(&free).map(tile).collect()
@@ -437,6 +524,12 @@ pub async fn let_in(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
 }
 
 pub async fn remove(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let step = Step("/people/remove", "removing this person", "eliminar a esta persona");
+    let back = page_of(&f);
+    surely(v, f, step, &back, removed).await
+}
+
+async fn removed(v: Visit, f: Sent) -> Answered {
     let v = v.at(format!("/people/remove?id={}", web::encode(&f.id)));
     let how = if f.how == "delete" { How::Delete } else { How::Archive };
     if how == How::Delete {
@@ -480,6 +573,11 @@ pub async fn gone_page(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
 }
 
 pub async fn gone(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let step = Step("/people/gone", "deleting it in the apps", "borrarlo en las apps");
+    surely(v, f, step, "/people", deleted).await
+}
+
+async fn deleted(v: Visit, f: Sent) -> Answered {
     let v = v.at(format!("/people/gone?id={}", web::encode(&f.id)));
     let Some(r) = archived(&v, &f.id).await? else {
         return Ok(to("/people"));
@@ -634,17 +732,21 @@ fn show(v: &Visit, link: Option<String>, (en, es): (&str, &str), then: &str) -> 
 }
 
 pub async fn new_password(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
-    send_link(v, f, Purpose::NewPassword, ("New password", "Contraseña nueva")).await
+    let step = Step(
+        "/people/new-password",
+        "a link for a new password",
+        "un enlace para otra contraseña",
+    );
+    let what = ("New password", "Contraseña nueva");
+    let back = page_of(&f);
+    surely(v, f, step, &back, |v, f| send_link(v, f, Purpose::NewPassword, what)).await
 }
 
 pub async fn lost_key(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
-    send_link(
-        v,
-        f,
-        Purpose::Recover,
-        ("Lost phone or key", "Teléfono o llave perdidos"),
-    )
-    .await
+    let step = Step("/people/lost-key", "a recovery link", "un enlace de recuperación");
+    let what = ("Lost phone or key", "Teléfono o llave perdidos");
+    let back = page_of(&f);
+    surely(v, f, step, &back, |v, f| send_link(v, f, Purpose::Recover, what)).await
 }
 
 const INVITE: (&str, &str) = ("The invite", "La invitación");
@@ -661,6 +763,11 @@ pub async fn invite_page(Owner(v): Owner) -> Answered {
 }
 
 pub async fn invite(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let step = Step("/people/invite", "making the invite", "crear la invitación");
+    surely(v, f, step, "/people/invite", invited).await
+}
+
+async fn invited(v: Visit, f: Sent) -> Answered {
     let a = &v.app;
     let t = |en, es| v.look.lang.t(en, es);
     let written = Inviting {
@@ -731,6 +838,15 @@ pub async fn invite_close(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
 }
 
 pub async fn invite_link(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let step = Step(
+        "/people/invite/link",
+        "a new link for the invite",
+        "otro enlace para la invitación",
+    );
+    surely(v, f, step, "/people", linked).await
+}
+
+async fn linked(v: Visit, f: Sent) -> Answered {
     let v = v.at("/people");
     let a = &v.app;
     if !v.good(&f) {

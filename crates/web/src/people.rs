@@ -4,7 +4,7 @@
 use maud::{Markup, html};
 
 use crate::me::{civil, day};
-use crate::{Lang, Look, Width, act, again, back_to, bad, hidden, initial, page};
+use crate::{Lang, Look, Width, act, again, back_to, bad, hidden, initial, key_form_with, page};
 
 #[derive(Debug, Clone)]
 pub struct Person {
@@ -12,6 +12,10 @@ pub struct Person {
     pub name: String,
     pub email: Option<String>,
     pub email_ok: bool,
+    /// They have a key or codes.
+    pub second: bool,
+    /// Something of theirs opens only with one.
+    pub needs_second: bool,
     /// `active`, `paused` or `waiting`.
     pub state: &'static str,
     pub until: Option<i64>,
@@ -44,8 +48,10 @@ pub struct Group<'a> {
     pub holds: Vec<&'a str>,
     /// All of them, for the script.
     pub has: Vec<&'a str>,
-    /// Is a password enough? None: nothing it opens asks for more.
+    /// Is a password enough? None: there is nothing to choose.
     pub easy: Option<bool>,
+    /// The apps it opens that ask for both factors whatever is chosen.
+    pub always: Vec<String>,
 }
 
 /// Accounts somebody may have had before, in an app that is not signed in to with porter alone.
@@ -62,6 +68,7 @@ fn tile(l: &Look, g: &Group) -> Markup {
         @if !g.name.is_empty() && !g.name.eq_ignore_ascii_case(g.group) { small { (g.name) } }
         @if !g.holds.is_empty() { small.holds { (t("In it:", "Dentro:")) " " (g.holds.join(", ")) } }
         @if g.fixed { small { (t("From the configuration", "De la configuración")) } }
+        @else if g.easy.is_none() && !g.always.is_empty() { small { (t("Always both factors", "Siempre los dos factores")) } }
         @else if g.easy.is_none() { small { (t("Always only a password", "Siempre solo la contraseña")) } }
     } };
     html! { div.group.fixed[g.fixed].wide[g.holds.len() > 3] data-group=(g.group) data-has=(g.has.join("\n")) hidden[g.inside] {
@@ -70,6 +77,7 @@ fn tile(l: &Look, g: &Group) -> Markup {
         @if let Some(yes) = g.easy {
             @let text = t("A password is enough", "Basta la contraseña");
             label.enough { input type="checkbox" aria-label=(format!("{text}: {}", g.group)) name=(format!("one:{}", g.group)) value="1" checked[yes]; (text) }
+            @if !g.always.is_empty() { div.enough.still { (t("Both factors all the same for:", "Aun así, los dos factores para:")) " " (g.always.join(", ")) } }
         }
     } }
 }
@@ -126,8 +134,18 @@ fn facts(l: &Look, given: &[String], eased: &[String], more: Markup) -> Markup {
 
 fn about(l: &Look, p: &Person) -> Markup {
     let t = |en, es| l.lang.t(en, es);
-    let until = html! { @if let Some(u) = p.until { span { (t("Until", "Hasta el")) " " (day(l, u - 1)) "." } } };
-    facts(l, &p.given, &p.eased, until)
+    let more = html! {
+        @if let Some(u) = p.until { span { (t("Until", "Hasta el")) " " (day(l, u - 1)) "." } }
+        @if p.email.is_none() || !p.email_ok { span { (t("No confirmed email.", "Sin correo confirmado.")) } }
+        @if !p.second && !p.needs_second { span { (t("No second factor, and nothing of theirs asks for one.",
+            "Sin segundo factor, y nada de lo suyo lo pide.")) } }
+    };
+    facts(l, &p.given, &p.eased, more)
+}
+
+/// Beside the name, because something is missing: some of what they were given does not open for them.
+fn no_second(l: &Look, p: &Person) -> Markup {
+    html! { @if p.needs_second && !p.second { span.state.bad { (l.lang.t("no second factor", "sin segundo factor")) } } }
 }
 
 pub fn list(l: &Look, all: &[Person], invites: &[Invite], gone: &[Gone]) -> Markup {
@@ -135,7 +153,7 @@ pub fn list(l: &Look, all: &[Person], invites: &[Invite], gone: &[Gone]) -> Mark
     let row = |p: &Person| {
         html! { li.tiled {
             span.tile aria-hidden="true" { (initial(&p.name)) }
-            div.what { strong { (p.name) } (state(l, p.state)) (about(l, p)) }
+            div.what { strong { (p.name) } (state(l, p.state)) (no_second(l, p)) (about(l, p)) }
             div.do {
                 @if p.state == "waiting" {
                     (act(l, "/people/remove", &p.id, t("Refuse", "Rechazar"), "link bad"))
@@ -394,6 +412,46 @@ pub fn invite(l: &Look, o: &Offer, f: &Inviting, say: Option<&str>) -> Markup {
                 label.check { input type="checkbox" name="wait" value="1" checked[f.wait]; (t("Wait for my yes before they get in", "Esperar mi visto bueno antes de dejar entrar")) }
                 button.btn.main { (t("Make the link", "Crear el enlace")) }
             }
+        },
+    )
+}
+
+/// What a proof is asked for: the form that was sent, to be sent again with the proof in it.
+pub struct Proving<'a> {
+    /// Where the form goes.
+    pub action: &'a str,
+    /// What happens then, in a few words.
+    pub what: &'a str,
+    /// All that was filled in.
+    pub filled: &'a [(String, String)],
+    pub back: &'a str,
+    pub code: bool,
+    pub key: bool,
+}
+
+/// Before an invite, a removal or a recovery link: is it still the owner? Then it goes on by itself.
+pub fn prove(l: &Look, p: &Proving, say: Option<&str>) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let filled = html! { @for (name, value) in p.filled { input type="hidden" name=(name) value=(value); } };
+    page(
+        l,
+        Width::One,
+        t("Is it still you?", "¿Sigues siendo tú?"),
+        html! {
+            h1 { (t("Is it still you?", "¿Sigues siendo tú?")) }
+            p.lead { (t("Then it goes on:", "Después sigue:")) " " strong { (p.what) } ". "
+                (t("What you filled in is kept.", "Lo que has rellenado se conserva.")) }
+            (bad(say))
+            @if p.key { (key_form_with(l, p.action, "/again/key/ask", t("Use your key", "Usar tu llave"), true, &filled)) }
+            @if p.key && p.code { div.or { (t("or", "o")) } }
+            @if p.code {
+                form method="post" action=(p.action) { (hidden(l, "")) (filled)
+                    label.field { (t("Code from your app", "Código de tu app"))
+                        input.code name="code" inputmode="numeric" maxlength="7" autocomplete="one-time-code" required; }
+                    button.btn.full.main[!p.key] { (t("Continue", "Continuar")) }
+                }
+            }
+            div.end-links { a href=(p.back) { (t("Back", "Volver")) } }
         },
     )
 }

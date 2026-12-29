@@ -314,6 +314,119 @@ async fn from_invite_to_removal() {
     );
 }
 
+/// An open browser is not enough to let somebody in, remove somebody or make a recovery link: only a fresh second
+/// factor is, and what was filled in goes on with it.
+#[tokio::test]
+async fn the_owner_proves_it_again_and_loses_nothing() {
+    let p = porter().await;
+    let mut o = owner(&p).await;
+    let page = o.see("/codes").await.body;
+    let sealed = value(&page, "prompt");
+    let typed = p.new_code(&sealed, "admin").await;
+    let set = [("prompt", &sealed[..]), ("code", &typed[..])];
+    assert_eq!(o.send("/codes", "/codes", &set).await.to, "/password");
+
+    const OLD: &str = "UPDATE sessions SET second_at = unixepoch() - 400 WHERE person = 'c3';
+        UPDATE codes SET last_step = 0 WHERE person = 'c3'";
+    // The password alone, however fresh, does not count: only `second_at` is old here.
+    p.sql(OLD).await;
+    let invite = [
+        ("name", "Film \"night\""),
+        ("gives:films", "1"),
+        ("one:films", "1"),
+        ("days", "30"),
+        ("places", "3"),
+        ("wait", "1"),
+    ];
+    let asked = o.send("/people/invite", "/people/invite", &invite).await;
+    assert!(asked.body.contains("Is it still you?") && !asked.body.contains("/join?code="));
+    for kept in [
+        "action=\"/people/invite\"",
+        "name=\"name\" value=\"Film &quot;night&quot;\"",
+        "name=\"gives:films\" value=\"1\"",
+        "name=\"one:films\" value=\"1\"",
+        "name=\"days\" value=\"30\"",
+        "name=\"places\" value=\"3\"",
+        "name=\"wait\" value=\"1\"",
+    ] {
+        assert!(asked.body.contains(kept), "{kept}: {}", asked.body);
+    }
+    let with = |code: &'static str| invite.iter().copied().chain([("code", code)]).collect::<Vec<_>>();
+    let wrong = o.send("/people/invite", "/people/invite", &with("000000x")).await;
+    assert!(wrong.status == 403 && wrong.body.contains("name=\"gives:films\"") && !wrong.body.contains("/join?code="));
+    let form: Vec<_> = invite.iter().copied().chain([("code", &typed[..])]).collect();
+    let made = o.send("/people/invite", "/people/invite", &form).await;
+    assert!(made.body.contains("/join?code="), "{}", made.body);
+    let list = o.see("/people").await;
+    assert_eq!(list.status, 200, "still signed in, with the new cookies");
+    assert!(list.body.contains("Film &quot;night&quot;") && list.body.contains("Places left: 3"));
+    // Now it is fresh, for the next few minutes.
+    let made = o.send("/people/one?id=a1", "/people/lost-key", &[("id", "a1")]).await;
+    assert!(made.body.contains("/recover?code="));
+
+    let id = value(list.body.split("/people/invite/link").nth(1).unwrap(), "id");
+    p.sql(OLD).await;
+    for (path, id) in [
+        ("/people/new-password", "a1"),
+        ("/people/lost-key", "a1"),
+        ("/people/invite/link", &id[..]),
+        ("/people/remove", "a1"),
+    ] {
+        let r = o.send("/people", path, &[("id", id), ("how", "archive")]).await;
+        assert!(
+            r.body.contains("Is it still you?") && !r.body.contains("?code="),
+            "{path}"
+        );
+        assert!(r.body.contains(&format!("name=\"id\" value=\"{id}\"")), "{path}");
+    }
+    assert!(o.see("/people").await.body.contains("<strong>ana</strong>"));
+    let mail = [("id", "a1"), ("email", "other@example.org")];
+    let r = o.send("/people/email?id=a1", "/people/email", &mail).await;
+    assert!(r.body.contains("Is it still you?") && r.body.contains("name=\"email\" value=\"other@example.org\""));
+    // What asks for nothing: ending somebody's access.
+    assert_eq!(
+        o.send("/people", "/people/pause", &[("id", "a1")]).await.to,
+        "/people/one?id=a1"
+    );
+    let form = [("id", "a1"), ("how", "archive"), ("code", &typed[..])];
+    assert_eq!(o.send("/people", "/people/remove", &form).await.to, "/people");
+    assert!(!o.see("/people").await.body.contains("one?id=a1"));
+}
+
+#[tokio::test]
+async fn people_shows_what_is_missing() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1 WHERE id = 'a1'").await;
+    let mut o = owner(&p).await;
+    let row = |body: &str, name: &str| {
+        let from = body
+            .split(&format!("<strong>{name}</strong>"))
+            .nth(1)
+            .unwrap()
+            .to_string();
+        from.split("</li>").next().unwrap().to_string()
+    };
+    let (mail, needed, fact) = (
+        "No confirmed email.",
+        ">no second factor<",
+        "No second factor, and nothing",
+    );
+    let list = o.see("/people").await.body;
+    let (ana, admin) = (row(&list, "ana"), row(&list, "admin"));
+    assert!(
+        !ana.contains(mail) && ana.contains(fact) && !ana.contains(needed),
+        "{ana}"
+    );
+    assert!(
+        admin.contains(mail) && admin.contains(needed) && !admin.contains(fact),
+        "{admin}"
+    );
+    p.sql("INSERT INTO codes (person, secret, created) SELECT id, x'00', 0 FROM people")
+        .await;
+    let list = o.see("/people").await.body;
+    assert!(!list.contains(needed) && !list.contains(fact));
+}
+
 #[tokio::test]
 async fn names_email_and_codes() {
     let p = porter().await;

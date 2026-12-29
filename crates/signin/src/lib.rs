@@ -5,6 +5,7 @@
 pub mod code;
 pub mod key;
 pub mod link;
+pub mod mailed;
 pub mod password;
 pub mod session;
 pub mod tries;

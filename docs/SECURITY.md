@@ -6,9 +6,15 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 ## Proof
 1. A session holds what was proved **in it**: password, code, key. Owning a second factor counts for nothing.
 2. A passkey counts as two factors only if the key itself checked the person (user verification required and confirmed); otherwise as one.
-3. A rule or app that wants two factors gets them, whatever the account usually does. The owner can ease it per person and group, except for the owner's own group. A new session id at sign-in and at every added proof.
+3. A rule or app that wants two factors gets them, whatever the account usually does. The owner can ease it per person and group, except for the owner's own group
+   and the apps in `always_both`: those ask everybody, also when an app renews its sign-in. A new session id at sign-in and at every added proof.
 4. Changing a password, key, code or PIN asks for a fresh proof (minutes), also at home: a key or code from who has one; otherwise
-   the password. The first key or code, another email address and a backup one can be set up at home, or within a day of choosing the password with a link: a stolen password is not enough.
+   the password. The first key or code, another email address and a backup one can be set up at home, within a day of choosing the
+   password with a link, or after a code mailed to a confirmed address: a stolen password is not enough. The code is good in the session that asked for it,
+   once, for 15 minutes. Whoever has no confirmed address may give a first one with only the password,
+   and the owner hears of it: a stolen password reaches a second factor that way.
+   The owner's pages ask for the key or a code again, unless one was given in the last five minutes, before an invite or a new link for one,
+   a removal or deletion, a change of somebody's email, and a link to a new password or past a lost key: a browser left open is not enough. The form goes on by itself after the proof.
 5. Being home may open what the configuration says. It is never the administrator's sign-in.
 
 ## Guessing
@@ -32,6 +38,7 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 ## Ending
 15. Pausing, removing, a new password, "Sign out everywhere" and the owner's "End all" end sessions, refresh tokens, app tokens and waiting links at once. "Sign out
     everywhere" and "End all others" leave app tokens, and say so. Apps with sessions of their own are told if they can be (`logout`); the page names those that cannot. An access token that an app checks by itself lives five minutes more. At each refresh: person, pause, end date and rule are looked at again.
+    An app token is asked about at every request: its owner's groups, `tokens_for` and the rules, as they are then.
 16. A reset never removes or skips the second factor and never adds a key. Nor do two
     in a row: for a week after one, only the owner can give a link that removes a second factor.
 

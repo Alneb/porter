@@ -197,11 +197,17 @@ pub(crate) fn copy(l: &Look, name: &str, value: &str) -> Markup {
 /// A form that asks for a key. `keys.js` gets the prompt, has the browser answer it and sends the
 /// form as usual; without a script it says so.
 fn key_form(l: &Look, action: &str, ask: &str, rd: &str, label: &str, main: bool) -> Markup {
+    let rd = html! { @if !rd.is_empty() { input type="hidden" name="rd" value=(rd); } };
+    key_form_with(l, action, ask, label, main, &rd)
+}
+
+/// `more`: what else the form carries.
+fn key_form_with(l: &Look, action: &str, ask: &str, label: &str, main: bool, more: &Markup) -> Markup {
     html! {
         form method="post" action=(action) data-key=(ask)
             data-sorry=(l.lang.t("The key did not answer. Try again.", "La llave no respondió. Prueba otra vez."))
             data-none=(l.lang.t("This browser cannot use keys.", "Este navegador no puede usar llaves.")) {
-            (hidden(l, rd))
+            (hidden(l, "")) (more)
             input type="hidden" name="prompt";
             input type="hidden" name="answer";
             input type="hidden" name="keep" value="1";

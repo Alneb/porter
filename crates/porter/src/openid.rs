@@ -21,7 +21,7 @@ use web::sign::{self, Asks, Sorry};
 use crate::accounts::{Other, all_accounts};
 use crate::answer::{Answered, json, no, to, to_signin};
 use crate::app::{App, Shared, now};
-use crate::config::Openid;
+use crate::config::{AlwaysBoth, Openid};
 use crate::enter::{code_right, has, pin_right};
 use crate::visitor::{Asked, Sent, Visit};
 
@@ -37,7 +37,8 @@ pub struct Apps {
 }
 
 impl Apps {
-    pub fn new(c: &Openid) -> Result<Self> {
+    /// `always`: the apps that ask for both factors whatever else is said.
+    pub fn new(c: &Openid, always: &[AlwaysBoth]) -> Result<Self> {
         let pem = zeroize::Zeroizing::new(std::fs::read_to_string(&c.key_file).context("reading the signing key")?);
         let mut clients = c.clients.clone();
         for c in &mut clients {
@@ -47,6 +48,7 @@ impl Apps {
                 hex::decode_to_slice(text.trim(), &mut hash).with_context(|| format!("the secret of {}", c.id))?;
                 c.secret_hash = Some(hash);
             }
+            c.always_both = always.iter().any(|b| b.clients.contains(&c.id));
             c.check()?;
             if let Some(u) = &c.logout {
                 jellyfin::call::Neighbour::new("logout", u)?;
@@ -195,8 +197,8 @@ async fn go(v: &Visit, w: &Wish, s: &Session, proof: Option<Given>) -> Answered 
 }
 
 fn leave(v: &Visit, w: &Wish, place: &str, new: Option<&Cookies>) -> Response {
-    // An app's own address: browsers do not go there straight from a form.
-    let mut r = if !place.starts_with("https://") {
+    // An app's own address, or one that leads to it: browsers do not go there straight from a form.
+    let mut r = if w.client.hands_on || !place.starts_with("https://") {
         let mut r = v.page(StatusCode::OK, choose::onward(&v.look, &w.client.name, place));
         if let Ok(to) = HeaderValue::from_str(&format!("0;url={place}")) {
             r.headers_mut().insert("refresh", to);
@@ -463,6 +465,16 @@ fn caller(a: &App, h: &HeaderMap, text: &str) -> Option<(Client, HashMap<String,
     Some((oidc::who(&a.openid.as_ref()?.clients, sent, &form)?.clone(), form))
 }
 
+/// The app a refused request says it is, for the log: only a name from the configuration, never what was typed.
+fn claimed(a: &App, h: &HeaderMap, text: &str) -> Option<String> {
+    let name = match basic(h) {
+        Ok(Some((name, _))) => name,
+        _ => oidc::once(text)?.remove("client_id")?,
+    };
+    let known = a.openid.as_ref()?.clients.iter().find(|c| c.id == name)?;
+    Some(known.id.clone())
+}
+
 fn unknown(a: &App, h: &HeaderMap) -> Response {
     let mut r = body(
         StatusCode::UNAUTHORIZED,
@@ -475,7 +487,12 @@ fn unknown(a: &App, h: &HeaderMap) -> Response {
 
 pub async fn token(State(a): State<Shared>, h: HeaderMap, text: String) -> Answered {
     let Some((client, form)) = caller(&a, &h, &text) else {
-        tracing::warn!("an app's token request was refused: unknown app or wrong secret");
+        match claimed(&a, &h, &text) {
+            Some(app) => {
+                tracing::warn!(%app, "an app's token request was refused: wrong secret, or not sent the way it is registered")
+            }
+            None => tracing::warn!("an app's token request was refused: no app of that name"),
+        }
         return Ok(unknown(&a, &h));
     };
     let (app, now) = (a.clone(), now());

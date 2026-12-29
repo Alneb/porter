@@ -129,6 +129,7 @@ legend { padding: 0; margin-bottom: .25rem; font-size: var(--sm); font-weight: 6
 .group.fixed, .group:has(.what input:checked) { border-color: var(--line-2); }
 .enough { display: grid; grid-template-columns: 1.125rem minmax(0, 1fr); gap: 0 .625rem; padding: .5rem .625rem; border-top: 1px solid var(--line); cursor: pointer; }
 /* It matters only once the group is given. A browser that does not know :has shows it always. */
+.enough.still { grid-template-columns: minmax(0, 1fr); padding-top: 0; border-top: 0; cursor: default; }
 .group:not(.fixed, :has(.what input:checked)) .enough { display: none; }
 .what .names { display: flex; flex-wrap: wrap; gap: .25rem; margin: .25rem 0; }
 .names b { padding: 0 .375rem; border-radius: var(--r); background: var(--tile); color: var(--fg); font-size: var(--xs); font-weight: 400; }

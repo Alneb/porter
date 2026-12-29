@@ -9,7 +9,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use signin::password::Checked;
 use signin::session::Cookies;
-use signin::{key, session, tries};
+use signin::{key, mailed, session, tries};
 use store::{DAY, Kind, OptionalExtension, Transaction, params};
 use web::me::{self, Device, Say};
 use web::sign::{Asks, Sorry};
@@ -23,6 +23,7 @@ use crate::owner::is_guest;
 use crate::visitor::{Asked, Sent, Visit};
 
 /// Opening the page needs a proof this recent, and its forms a little less: time to fill them in.
+/// What an owner does to other people needs one as recent as `OPEN` when it is sent: nothing filled in is lost there.
 pub const OPEN: i64 = 5 * 60;
 pub const SEND: i64 = 15 * 60;
 
@@ -66,23 +67,31 @@ impl Me {
         s.fresh(self.v.now, within)
     }
 
-    /// May they set up a second factor, or change their email? Without a second factor that needs more than the password, which may be
-    /// stolen: being at home, or having chosen it with a link in the last day.
+    /// May they set up a second factor? Without one already that needs more than the password, which may be
+    /// stolen: being at home, having chosen it with a link in the last day, or a code from their mailbox.
     pub async fn may_add(&self) -> Result<bool> {
         if self.code || !self.keys.is_empty() || self.v.app.cfg.at_home(self.v.ip) {
             return Ok(true);
         }
-        let (person, now) = (self.s.person.clone(), self.v.now);
-        let since = self.v.app.store.change(move |t| people::since_link(t, &person, now));
-        Ok(since.await?.is_some_and(|ago| ago < DAY))
+        let (person, session, now) = (self.s.person.clone(), self.s.id.clone(), self.v.now);
+        let work = move |t: &Transaction| {
+            let link = people::since_link(t, &person, now)?.is_some_and(|ago| ago < DAY);
+            Ok(link || mailed::given(t, &session, now)?)
+        };
+        self.v.app.store.change(work).await
+    }
+
+    /// Are app tokens for them? Whom they are not for sees nothing of them.
+    pub fn tokens(&self) -> bool {
+        self.v.app.cfg.has_tokens(&self.s.groups)
     }
 
     pub fn not_here(&self) -> Response {
         let t = |en, es| self.v.look.lang.t(en, es);
         let title = t("Not from here", "Desde aquí no");
         let text = t(
-            "With only a password, this works at home, or within a day of choosing the password with a link. Or ask whoever invited you.",
-            "Solo con contraseña, esto funciona en casa, o en el día en que eliges la contraseña con un enlace. O pídeselo a quien te invitó.",
+            "With only a password, this works at home, or with a code from your mailbox. Give an email address first, under \"About you\", and confirm it. Or ask whoever invited you.",
+            "Solo con contraseña, esto funciona en casa o con un código de tu correo. Pon antes una dirección en «Sobre ti» y confírmala. O pídeselo a quien te invitó.",
         );
         self.v
             .page(StatusCode::FORBIDDEN, web::sign::message(&self.v.look, title, text))
@@ -102,7 +111,7 @@ pub async fn hub(m: Me) -> Answered {
     let (person, now) = (m.by(), m.v.now);
     let n = a.store.change(move |t| Ok(session::of(t, &person, now)?.len())).await?;
     let guest = guest(&m).await?;
-    m.v.ok(me::hub(&m.v.look, m.keys.len(), m.code, n, guest))
+    m.v.ok(me::hub(&m.v.look, m.keys.len(), m.code, n, guest, m.tokens()))
 }
 
 /// Came with an invite, so may leave; the others are in the configuration.
@@ -233,6 +242,7 @@ async fn ways(m: &Me, wrong: bool, say: Option<Say>) -> Answered {
         },
         not_home,
         may_add: m.may_add().await?,
+        by_mail: m.has_mailbox().await?,
         always_key: m.v.app.cfg.switching.always_key.contains(&m.s.name),
         remember: m.v.app.cfg.switching.remember,
     };
@@ -297,8 +307,8 @@ pub async fn key_add(m: Me, Form(f): Form<Sent>) -> Answered {
     if !m.v.good(&f) || !m.fresh(SEND) {
         return Ok(prove_first("/password"));
     }
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for("/password").await? {
+        return Ok(r);
     }
     let new = a
         .keys
@@ -408,7 +418,7 @@ pub async fn switching(m: Me, Form(f): Form<Sent>) -> Answered {
 }
 
 /// Where a fresh proof may lead: nowhere but these.
-fn then(rd: &str) -> &'static str {
+pub fn then(rd: &str) -> &'static str {
     [
         "/password/new",
         "/email",

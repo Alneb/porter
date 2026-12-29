@@ -66,13 +66,21 @@ pub struct Client {
     pub audience: Vec<String>,
     /// Where the app wants to hear that somebody was signed out everywhere: `http://` on an internal network.
     pub logout: Option<String>,
+    /// Its address sends people on to an app on their device (Vaultwarden, to `bitwarden://`). Browsers block that at the
+    /// end of a form, so they leave from a page of ours, as for an address that is an app's own.
+    #[serde(default)]
+    pub hands_on: bool,
+    /// Both factors from everybody, whatever `opens` or the owner say. Porter's configuration says so in one place
+    /// for the app and its sites.
+    #[serde(skip)]
+    pub always_both: bool,
 }
 
 impl Client {
     /// `Some(true)`: with both factors.
     pub fn may(&self, groups: &Groups) -> Option<bool> {
         let opens: Vec<_> = self.opens.iter().map(|o| (&o.group[..], o.both)).collect();
-        groups.may(&opens)
+        groups.may(&opens).map(|both| both || self.always_both)
     }
 
     pub fn check(&self) -> Result<()> {
@@ -454,6 +462,8 @@ mod tests {
             }],
             id_claims: own(&["groups"]),
             logout: None,
+            hands_on: false,
+            always_both: false,
             audience: vec![],
         }
     }
@@ -585,6 +595,14 @@ mod tests {
             t.execute("INSERT INTO groups (person, name, listed) VALUES ('a', 'user', 1)", [])?;
             let one = grant(t, &request(), "a", &Proved { at: 0, both: false }, "", 0)?;
             assert_eq!(token(t, &i, &c, &with_code(one.expose(), VERIFIER), 1)?, NO, "this app wants both factors");
+            // Signed in with a password while that was enough, and then the app asks for both always.
+            let mut easy = client();
+            easy.opens[0].both = false;
+            let one = grant(t, &request(), "a", &Proved { at: 0, both: false }, "", 0)?;
+            let got = token(t, &i, &easy, &with_code(one.expose(), VERIFIER), 1)?.unwrap();
+            easy.always_both = true;
+            assert!(userinfo(t, &[easy.clone()], got["access_token"].as_str().unwrap(), 2)?.is_none());
+            assert_eq!(token(t, &i, &easy, &renew(&got), 2)?, NO, "not renewed");
             Ok(())
         })
         .await

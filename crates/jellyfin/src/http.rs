@@ -106,6 +106,10 @@ enum Answer {
 
 /// Every app asks something before it signs in.
 const BEFORE_SIGN_IN: &str = "no token";
+/// The same for a picture or a film.
+const BEFORE_PICTURES: &str = "media without a token";
+/// How long an app may take to be signed in before the owner hears that it isn't.
+const SETTLES: std::time::Duration = std::time::Duration::from_secs(120);
 
 enum Verdict {
     Allow,
@@ -153,6 +157,18 @@ async fn verify(Ext(app): Ext<Arc<App>>, From(ip): From, headers: HeaderMap) -> 
             Some(Whose::Home(_)) if why == BEFORE_SIGN_IN => {}
             // Never let through, signed in or not: only the log needs to know.
             Some(Whose::Home(_)) if matches!(verdict, Verdict::Forbidden(_)) => {}
+            // An app may ask for its pictures a moment before it is signed in, and is let in then (2026-12-28: the owner
+            // was told of a friend who was watching).
+            Some(whose) if why == BEFORE_PICTURES => {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(SETTLES).await;
+                    let now = unix_now();
+                    if !app.state.leased(ip, now) {
+                        app.alerts.refused(&whose, &d, ip, why, now);
+                    }
+                });
+            }
             Some(whose) => app.alerts.refused(&whose, &d, ip, why, now),
             None => {}
         }
@@ -204,7 +220,7 @@ impl App {
                 Verdict::SignIn("no token, at home")
             }
             // An app that forgot its token for pictures or a film; the plain one also comes before every sign-in.
-            Access::Media if tokens.is_empty() => Verdict::SignIn("media without a token"),
+            Access::Media if tokens.is_empty() => Verdict::SignIn(BEFORE_PICTURES),
             _ if tokens.is_empty() => Verdict::SignIn(BEFORE_SIGN_IN),
             _ if unsure => Verdict::Later,
             _ if !known => Verdict::SignIn("unknown token"),

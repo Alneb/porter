@@ -12,15 +12,16 @@ use people::{No, Person};
 use qrcode::{Color, QrCode};
 use signin::link::Purpose;
 use signin::{code, session, tries};
-use store::{Kind, Transaction};
+use store::{Kind, Transaction, ring};
 use web::about as pages;
 use web::sign::{Sorry, sorry};
 
 use crate::act::Act;
 use crate::answer::{Answered, to, to_signin};
 use crate::letters::Event;
+use crate::mailed::FOR_AN_APP;
 use crate::me::{Me, OPEN, SEND, prove_first};
-use crate::owner::Owner;
+use crate::owner::{Owner, Step, surely};
 use crate::visitor::{Asked, Sent, Visit};
 
 fn typed(f: &Sent) -> About {
@@ -134,7 +135,14 @@ async fn email_page(v: &Visit, who: &Person, whose: bool, typed: &str, say: Opti
     ))
 }
 
-async fn email_send(v: &Visit, who: &Person, whose: bool, email: &str) -> Answered {
+/// Nobody else can hear of it: there was no mailbox to warn. The owner may know that it was not them.
+fn tell_owner(act: &Act, t: &Transaction) -> Result<()> {
+    let what = "gave a first email address with only a password, not at home";
+    ring(t, act.now, &act.who, Kind::Ways, what, &act.place)
+}
+
+/// `bare`: with nothing but the password.
+async fn email_send(v: &Visit, who: &Person, whose: bool, email: &str, bare: bool) -> Answered {
     let (act, id, email) = (v.act(), who.id.clone(), email.trim().to_string());
     let typed = email.clone();
     // Not a way to send mail to strangers without end.
@@ -147,7 +155,8 @@ async fn email_send(v: &Visit, who: &Person, whose: bool, email: &str) -> Answer
         if act.app.cfg.mail.is_none() {
             t.execute("UPDATE people SET email_ok = 0 WHERE id = ?1", [&id])?;
         }
-        change_email(&act, t, &id, &email)
+        change_email(&act, t, &id, &email)?;
+        if bare { tell_owner(&act, t) } else { Ok(()) }
     };
     match v.app.store.change(work).await {
         Ok(()) => email_page(v, who, whose, "", None, true).await,
@@ -166,8 +175,8 @@ pub async fn email(m: Me) -> Answered {
     if !m.fresh(OPEN) {
         return Ok(prove_first("/email"));
     }
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for_email("/email").await? {
+        return Ok(r);
     }
     match person(&m.v, &m.s.person).await? {
         Some(p) => email_page(&m.v, &p, false, p.email.as_deref().unwrap_or_default(), None, false).await,
@@ -180,11 +189,12 @@ pub async fn email_save(m: Me, Form(f): Form<Sent>) -> Answered {
         return Ok(prove_first("/email"));
     }
     // The address can get a new password, and that a second factor: a stolen password must not reach it (4).
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for_email("/email").await? {
+        return Ok(r);
     }
+    let bare = !m.may_add().await?;
     match person(&m.v, &m.s.person).await? {
-        Some(p) => email_send(&m.v, &p, false, &f.email).await,
+        Some(p) => email_send(&m.v, &p, false, &f.email, bare).await,
         None => Ok(to("/signin")),
     }
 }
@@ -198,7 +208,14 @@ pub async fn their_email(Owner(v): Owner, Query(q): Query<Asked>) -> Answered {
     email_page(&v, &who, true, &now, None, false).await
 }
 
+/// The address can get a new password: an open browser must not be enough to put another there.
 pub async fn their_email_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered {
+    let step = Step("/people/email", "changing this email", "cambiar este correo");
+    let back = format!("/people/one?id={}", web::encode(&f.id));
+    surely(v, f, step, &back, their_email_change).await
+}
+
+async fn their_email_change(v: Visit, f: Sent) -> Answered {
     let v = v.at(format!("/people/email?id={}", web::encode(&f.id)));
     let Some(who) = person(&v, &f.id).await? else {
         return Ok(to("/people"));
@@ -208,7 +225,7 @@ pub async fn their_email_save(Owner(v): Owner, Form(f): Form<Sent>) -> Answered 
     if !v.good(&f) || who.groups.owns(&a.cfg.owner_group) {
         return Ok(to("/people"));
     }
-    email_send(&v, &who, true, &f.email).await
+    email_send(&v, &who, true, &f.email, false).await
 }
 
 /// As for the main address: whoever holds one can get a new password (4).
@@ -216,8 +233,11 @@ pub async fn backup(m: Me) -> Answered {
     if !m.fresh(OPEN) {
         return Ok(prove_first("/email/backup"));
     }
-    if m.v.app.cfg.mail.is_none() || !m.may_add().await? {
-        return Ok(m.not_here());
+    if m.v.app.cfg.mail.is_none() {
+        return Ok(to("/about"));
+    }
+    if let Some(r) = m.more_for_email("/email/backup").await? {
+        return Ok(r);
     }
     m.v.ok(pages::backup(&m.v.look, "", None, false))
 }
@@ -243,16 +263,21 @@ pub async fn backup_add(m: Me, Form(f): Form<Sent>) -> Answered {
     if !m.v.good(&f) || !m.fresh(SEND) {
         return Ok(prove_first("/email/backup"));
     }
-    if m.v.app.cfg.mail.is_none() || !m.may_add().await? {
-        return Ok(m.not_here());
+    if m.v.app.cfg.mail.is_none() {
+        return Ok(to("/about"));
     }
-    let work = |t: &Transaction, act: &Act, email: &str| {
+    if let Some(r) = m.more_for_email("/email/backup").await? {
+        return Ok(r);
+    }
+    let bare = !m.may_add().await?;
+    let work = move |t: &Transaction, act: &Act, email: &str| {
         if !tries::take_short(t, &format!("mail {}", act.who), act.now)? {
             return Err(No::BadEmail.into());
         }
         backup::add(t, act.by(), email, act.now)?;
         act.warn(t, &act.who, Event::NewBackup)?;
-        act.mail_link(t, Purpose::ConfirmBackup, &act.who, email, &[email.into()])
+        act.mail_link(t, Purpose::ConfirmBackup, &act.who, email, &[email.into()])?;
+        if bare { tell_owner(act, t) } else { Ok(()) }
     };
     let no = change_backup(&m, &f, work).await?;
     let say = m.v.look.lang.t(
@@ -271,8 +296,8 @@ pub async fn backup_remove(m: Me, Form(f): Form<Sent>) -> Answered {
     if !m.v.good(&f) || !m.fresh(SEND) {
         return Ok(prove_first("/about"));
     }
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for("/about").await? {
+        return Ok(r);
     }
     let work = |t: &Transaction, act: &Act, email: &str| {
         // First, so that the one removed hears of it too.
@@ -312,12 +337,20 @@ pub async fn codes(m: Me, Query(q): Query<Asked>) -> Answered {
         return Ok(codes_first(&q.rd));
     }
     let m = m.at(format!("/codes?rd={}", web::encode(&q.rd)));
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for(&codes_page(&q.rd)).await? {
+        return Ok(r);
     }
     let mut secret = zeroize::Zeroizing::new([0u8; 20]);
     store::random(&mut secret[..])?;
     codes_show(&m, &q.rd, &secret[..], None)
+}
+
+fn codes_page(rd: &str) -> String {
+    if rd.is_empty() {
+        "/codes".into()
+    } else {
+        format!("{FOR_AN_APP}{}", web::encode(rd))
+    }
 }
 
 fn codes_first(rd: &str) -> Response {
@@ -334,8 +367,8 @@ pub async fn codes_on(m: Me, Form(f): Form<Sent>) -> Answered {
     if !m.v.good(&f) || !m.fresh(SEND) {
         return Ok(codes_first(&f.rd));
     }
-    if !m.may_add().await? {
-        return Ok(m.not_here());
+    if let Some(r) = m.more_for(&codes_page(&f.rd)).await? {
+        return Ok(r);
     }
     let sealed = URL_SAFE_NO_PAD.decode(&f.prompt).unwrap_or_default();
     // Of this session only.

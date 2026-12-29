@@ -28,6 +28,8 @@ in `people` is taken by somebody who was invited or removed: `serve` then leaves
   when the group is back. A group that gets another name has to be ticked anew. What people have from `people` follows the file, and so
   does everything that comes with another group.
 - The owner is who has `owner_group` in `people`. A group that includes it does not make one.
+- `tokens_for`: only people in one of these groups see app tokens and can make them. Left out: everybody. Asked again at every use:
+  the tokens of whoever is in none of them any more open nothing, and work again once they are back. Nothing is deleted, also when this list changes.
 - `kept_names`: names an invited person cannot take. Names in `rules` are kept too.
 - `rules`: as Authelia's `access_control`. The first that fits counts.
 - `openid.key_file`: `openssl genrsa -traditional 3072`.
@@ -35,6 +37,12 @@ in `people` is taken by somebody who was invited or removed: `serve` then leaves
   wants inside the ID token, not only when it asks. `audience`: for an app that reads the access token itself, which is then a signed JWT.
   `logout`: the app's address for [back-channel logout](https://openid.net/specs/openid-connect-backchannel-1_0.html), if it has one: "Sign out
   everywhere" then ends its session too. `http://` only inside your own network.
+  `hands_on`: true for an app whose web address sends people on to a program on their device, as Vaultwarden's does for Bitwarden's apps:
+  browsers block that after a form, so a page with a button comes between.
+- `always_both`: apps that nobody opens with only a password, whatever the owner ticks and whatever `rules` or `opens` say:
+  `[{"app": "Vaultwarden", "clients": ["vaultwarden"], "sites": ["vault.example.org"]}]`. `app` is for the pages, `clients` are ids in
+  `openid.clients`, `sites` hosts that nginx asks porter about; one of the two may be left out. What a rule leaves open to anybody (`bypass`)
+  stays open. An app somebody had opened with only a password is not renewed either. Not for Jellyfin's own apps, which come through the gate.
 - `inside`: for `porter jellyfin` only, about people in `groups`. nginx must have no way to it.
 - `helpers`: programs of your own that end removed people in other apps, each with its key and the apps it answers for (below).
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use serde::Deserialize;
-use store::groups::Includes;
+use store::groups::{Groups, Includes};
 use url::{Host, Url};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -29,6 +29,9 @@ pub struct Config {
     /// Switching account may ask for nothing here. Never the router's own address.
     pub home: Vec<IpNet>,
     pub owner_group: String,
+    /// Who may have app tokens: whoever is in one of these groups. None named: everybody. Asked again at every use.
+    #[serde(default)]
+    pub tokens_for: Vec<String>,
     /// Accounts that must exist. Everybody else comes with an invite.
     #[serde(default)]
     pub people: Vec<Listed>,
@@ -46,6 +49,9 @@ pub struct Config {
     pub people_at_home_only: bool,
     /// Signing in to apps.
     pub openid: Option<Openid>,
+    /// Apps that nobody opens with only a password, whatever the owner ticks or a rule says.
+    #[serde(default)]
+    pub always_both: Vec<AlwaysBoth>,
     /// Where porter's helpers ask. Never reachable through nginx.
     pub inside: Option<Inside>,
     /// Programs that lock or delete in their apps what removed people had there. They ask at `inside.listen`.
@@ -86,6 +92,20 @@ pub struct Openid {
     /// PEM, RSA. Authelia's is taken over, so apps notice nothing.
     pub key_file: PathBuf,
     pub clients: Vec<oidc::Client>,
+}
+
+/// One app, by every way into it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlwaysBoth {
+    /// As the pages call it.
+    pub app: String,
+    /// Its ids in `openid.clients`.
+    #[serde(default)]
+    pub clients: Vec<String>,
+    /// Its hosts that porter is asked about.
+    #[serde(default)]
+    pub sites: Vec<String>,
 }
 
 fn kept_names() -> Vec<String> {
@@ -215,6 +235,20 @@ impl Config {
                 }
             }
         }
+        // One that means nothing would leave its app open to a password alone, unnoticed.
+        for b in &self.always_both {
+            let known = |id: &String| self.openid.iter().flat_map(|o| &o.clients).any(|c| c.id == *id);
+            if b.app.trim().is_empty() || b.clients.is_empty() && b.sites.is_empty() {
+                bail!("always_both: {:?} names no app, or neither clients nor sites", b.app);
+            }
+            if let Some(c) = b.clients.iter().find(|c| !known(c)) {
+                bail!("always_both: {c:?} is not in `openid.clients`");
+            }
+            let fine = |h: &String| self.under(h) && !h.contains(['*', '/', ':']) && h.to_ascii_lowercase() == *h;
+            if let Some(h) = b.sites.iter().find(|h| !fine(h)) {
+                bail!("always_both: {h:?} is not one of the sites here, in small letters");
+            }
+        }
         let groups = self.groups()?;
         for g in &self.gives {
             if g.group == self.owner_group || g.group.contains('\n') {
@@ -291,6 +325,18 @@ impl Config {
         clean.set_path(u.path());
         clean.set_query(u.query());
         Some(clean)
+    }
+
+    /// The sites that nobody opens with only a password.
+    pub fn always_both_sites(&self) -> Vec<&str> {
+        let all = self.always_both.iter().flat_map(|b| &b.sites);
+        all.map(String::as_str).collect()
+    }
+
+    /// Are app tokens for somebody in these groups?
+    pub fn has_tokens(&self, groups: &Groups) -> bool {
+        let who = &self.tokens_for;
+        who.is_empty() || groups.that_open().iter().any(|g| who.contains(g))
     }
 
     pub fn at_home(&self, ip: IpAddr) -> bool {
@@ -375,6 +421,20 @@ pub mod tests {
         assert!(wrong(|c| c.home = vec!["0.0.0.0/0".parse().unwrap()]));
         assert_eq!(example().switching.always_key, ["admin"]);
         assert_eq!(example().switching.remember, 0);
+        for always in [
+            json!({"app": "Safe"}),
+            json!({"app": "", "sites": ["safe.example.org"]}),
+            json!({"app": "Safe", "clients": ["nobody"]}),
+            json!({"app": "Safe", "sites": ["*.example.org"]}),
+            json!({"app": "Safe", "sites": ["safe.example.net"]}),
+        ] {
+            let mut c = example();
+            c.always_both = vec![serde_json::from_value(always.clone()).unwrap()];
+            assert!(c.check().is_err(), "{always}");
+        }
+        let mut c = example();
+        c.always_both = serde_json::from_value(json!([{"app": "Safe", "sites": ["safe.example.org"]}])).unwrap();
+        c.check().unwrap();
         let includes = |all| wrong_with(serde_json::from_value(all).unwrap());
         let helpers = |c: &mut Config, apps: &[&str]| {
             let one = |a: &&str| json!({"key_file": "k", "apps": [a]});

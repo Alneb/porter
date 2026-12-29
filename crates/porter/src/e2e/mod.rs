@@ -267,6 +267,10 @@ const PHONE: &str = "app.photos:///back";
 
 /// An app that wants one factor, and one that wants both.
 async fn with_apps() -> Porter {
+    porter_with(apps_config()).await
+}
+
+fn apps_config() -> crate::config::Config {
     let mut cfg = example();
     let one = |id: &str, group: &str, both: bool| {
         serde_json::json!({"id": id, "name": id, "auth": "none", "pkce": true, "redirects": [BACK, PHONE],
@@ -275,7 +279,7 @@ async fn with_apps() -> Porter {
     let key = concat!(env!("CARGO_MANIFEST_DIR"), "/../oidc/tests/only-for-tests.pem");
     let c = serde_json::json!({"key_file": key, "clients": [one("photos", "user", false), one("books", "user", true), one("music", "films", true), one("tales", "series", true)]});
     cfg.openid = Some(serde_json::from_value(c).unwrap());
-    porter_with(cfg).await
+    cfg
 }
 
 fn wish(app: &str, more: &str) -> String {

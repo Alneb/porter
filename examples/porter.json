@@ -7,6 +7,7 @@
   "seal_key_file": "/run/secrets/seal.key",
   "home": ["192.168.1.0/24"],
   "owner_group": "admin",
+  "tokens_for": ["admin", "user"],
   "people": [
     { "name": "admin", "email": "admin@example.org", "groups": ["admin"] },
     { "name": "alice", "groups": ["user"], "password_hash_file": "/run/secrets/alice.argon2id" }

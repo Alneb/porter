@@ -4,6 +4,62 @@
 use super::*;
 
 #[tokio::test]
+async fn whom_tokens_are_not_for_sees_nothing_of_them() {
+    let mut cfg = example();
+    cfg.tokens_for = vec!["admin".into(), "user".into()];
+    let p = porter_with(cfg).await;
+    for (name, may) in [("ana", true), ("bob", false)] {
+        let mut b = p.browser(HOME);
+        b.sign_in(name, "right password", "").await;
+        assert_eq!(b.see("/me").await.body.contains("/tokens"), may, "{name}");
+        p.sql("UPDATE sessions SET second_at = first_at").await;
+        let seen = if may { 200 } else { 404 };
+        assert_eq!(b.see("/tokens").await.status, seen, "{name}");
+        assert_eq!(b.see("/tokens/new").await.status, seen, "{name}");
+        let form = [("name", "Phone"), ("hosts", "photos.example.org"), ("days", "30")];
+        let made = b.send("/me", "/tokens/new", &form).await;
+        assert_eq!(made.body.contains("lk_"), may, "{name}");
+    }
+}
+
+/// Decided when a token is used: without such a group it opens nothing, and with one again it does.
+#[tokio::test]
+async fn a_token_works_only_while_tokens_are_for_its_owner() {
+    let mut cfg = example();
+    cfg.tokens_for = vec!["series".into()];
+    let p = porter_with(cfg).await;
+    p.sql("INSERT INTO groups (person, name) VALUES ('a1', 'series')").await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let form = [("name", "Phone"), ("hosts", "photos.example.org"), ("days", "30")];
+    let made = b.send("/tokens/new", "/tokens/new", &form).await.body;
+    let token = made[made.find("lk_").unwrap()..].split('"').next().unwrap().to_string();
+    let ask = || {
+        let r = Request::builder()
+            .uri("/tokens/_/verify")
+            .header("x-real-ip", AWAY)
+            .header("x-latchkey-token", &token)
+            .header("x-original-url", "https://photos.example.org/")
+            .header("x-original-method", "GET");
+        p.send(r, String::new())
+    };
+    assert_eq!(ask().await.status, 204);
+    log();
+    p.sql("DELETE FROM groups WHERE person = 'a1' AND name = 'series'")
+        .await;
+    assert_eq!(b.open("https://photos.example.org/").await.status, 200, "ana still may");
+    assert_eq!(ask().await.status, 403, "the token does not");
+    let said = log();
+    assert!(
+        said.contains("tokens are not for") && !said.contains("token refused"),
+        "nothing to ban an address for: {said}"
+    );
+    p.sql("INSERT INTO groups (person, name) VALUES ('a1', 'series')").await;
+    assert_eq!(ask().await.status, 204, "back in the group");
+}
+
+#[tokio::test]
 async fn an_app_with_a_token() {
     let p = porter().await;
     let mut b = p.browser(AWAY);
@@ -191,6 +247,20 @@ async fn what_an_account_must_still_prove() {
         "{}",
         g.body
     );
+}
+
+/// The app's web address sends people on to their phone: its form must not lead there either.
+#[tokio::test]
+async fn an_app_that_hands_people_on() {
+    let mut cfg = with_apps().await.app.cfg.clone();
+    cfg.openid.as_mut().unwrap().clients[0].hands_on = true;
+    let p = porter_with(cfg).await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    let page = b.app("photos", "").await;
+    let g = b.see(&page).await;
+    assert_eq!((g.status.as_u16(), &g.to[..]), (200, ""));
+    assert!(g.body.contains(&format!("href=\"{BACK}?code=")));
 }
 
 /// The calls of an Android app with its own screens, in its order.
@@ -422,4 +492,69 @@ async fn an_invite_with_only_a_password() {
         let to = b.see(&ask).await.to;
         assert_eq!(p.redeem("music", &to).await.0, 200);
     }
+}
+
+/// Some apps ask for both factors whatever the owner ticked, by every way in; the rest of the group stays as it is.
+#[tokio::test]
+async fn a_password_is_never_enough_for_some_apps() {
+    let mut cfg = apps_config();
+    let all = &mut cfg.openid.as_mut().unwrap().clients;
+    let mut radio = all.iter().find(|c| c.id == "music").unwrap().clone();
+    radio.id = "radio".into();
+    all.push(radio);
+    cfg.always_both = serde_json::from_value(serde_json::json!([
+        {"app": "Safe", "clients": ["music"], "sites": ["photos.example.org", "open.example.org"]},
+        {"app": "Tales", "clients": ["tales"]},
+    ]))
+    .unwrap();
+    cfg.check().unwrap();
+    let p = porter_with(cfg).await;
+    p.sql("INSERT INTO groups (person, name, one_ok) VALUES ('b2', 'films', 1), ('b2', 'series', 1)")
+        .await;
+
+    // What the owner sees: a choice for films, with what it does not count for; none at all for series.
+    let mut o = owner(&p).await;
+    for page in ["/people/invite", "/people/one?id=b2"] {
+        let seen = o.see(page).await.body;
+        assert!(seen.contains("name=\"one:films\"") && seen.contains("Both factors all the same for: Safe<"));
+        assert!(
+            !seen.contains("one:series") && seen.contains("Always both factors<"),
+            "{page}"
+        );
+    }
+    assert!(o.see("/people").await.body.contains("Only a password for: films."));
+
+    let mut b = p.browser(AWAY);
+    b.sign_in("bob", "right password", "").await;
+    let ask = b.app("radio", "").await;
+    let to = b.see(&ask).await.to;
+    assert_eq!(p.redeem("radio", &to).await.0, 200, "as before");
+    let ask = b.app("tales", "").await;
+    assert!(b.see(&ask).await.body.contains("Set up codes now"));
+    let ask = b.app("music", "").await;
+    let got = b.see(&ask).await;
+    let rd = format!("{ORIGIN}{ask}");
+    let codes = format!("/codes?rd={}", encode(&rd));
+    assert!(got.to.is_empty() && got.body.contains(&codes), "{}", got.to);
+    // Setting one up takes being at home or a code by mail, as always; then on to the app.
+    b.ip = HOME.into();
+    let sealed = value(&b.see(&codes).await.body, "prompt");
+    let typed = p.new_code(&sealed, "bob").await;
+    let form = [("prompt", &sealed[..]), ("code", &typed), ("rd", &rd)];
+    assert_eq!(b.send(&codes, "/codes", &form).await.to, rd, "back to the app");
+    let to = b.see(&ask).await.to;
+    assert_eq!(p.redeem("music", &to).await.0, 200);
+
+    // Its site, though the rule says one factor.
+    let mut ana = p.browser(AWAY);
+    ana.sign_in("ana", "right password", "").await;
+    assert_ne!(ana.open(PHOTOS).await.status, 200);
+    assert_eq!(
+        ana.open("https://open.example.org/").await.status,
+        200,
+        "open to anybody"
+    );
+    p.sql("UPDATE sessions SET second_at = first_at WHERE person = 'a1'")
+        .await;
+    assert_eq!(ana.open(PHOTOS).await.status, 200);
 }

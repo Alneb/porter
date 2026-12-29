@@ -17,6 +17,7 @@ use web::tokens::{self as pages, Making};
 use crate::answer::{Answered, to};
 use crate::app::{Shared, now};
 use crate::door::{split, tell_who};
+use crate::enter::nowhere;
 use crate::letters::Event;
 use crate::me::{Me, OPEN, SEND, prove_first};
 use crate::visitor;
@@ -30,6 +31,9 @@ fn both(m: &Me) -> Option<Response> {
 }
 
 pub async fn list(m: Me) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
     let a = &m.v.app;
     if let Some(r) = both(&m) {
         return Ok(r);
@@ -50,6 +54,9 @@ pub async fn list(m: Me) -> Answered {
 }
 
 pub async fn new_page(m: Me) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
     match both(&m) {
         Some(r) => Ok(r),
         None if !m.fresh(OPEN) => Ok(prove_first("/tokens/new")),
@@ -58,6 +65,9 @@ pub async fn new_page(m: Me) -> Answered {
 }
 
 pub async fn new(m: Me, Form(f): Form<Sent>) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
     let a = &m.v.app;
     if let Some(r) = both(&m) {
         return Ok(r);
@@ -197,6 +207,12 @@ pub async fn verify(State(a): State<Shared>, ConnectInfo(p): Peer, h: HeaderMap)
         Ok(x) => x,
         Err(why) => return no(StatusCode::UNAUTHORIZED, why),
     };
+    // Decided at each use, so it works again once they are back in such a group. Nobody is guessing here: another
+    // line in the log than for a refused token, or a phone that keeps trying would get its whole address banned.
+    if !a.cfg.has_tokens(&person.groups) {
+        tracing::info!(%ip, %host, person = %person.id, "a token of somebody tokens are not for");
+        return Ok(StatusCode::FORBIDDEN.into_response());
+    }
     let (raw, query) = path.split_once('?').unwrap_or((path, ""));
     let Some(clean) = rules::clean_path(path) else {
         return no(StatusCode::FORBIDDEN, No::Odd);

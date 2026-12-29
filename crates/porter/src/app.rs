@@ -25,9 +25,9 @@ use zeroize::Zeroizing;
 use jellyfin::notify::Notifier;
 
 use crate::answer::{asset, to};
-use crate::config::Config;
+use crate::config::{AlwaysBoth, Config};
 use crate::visitor::Tokens;
-use crate::{about, accounts, api, app_tokens, door, enter, links, me, openid, owner};
+use crate::{about, accounts, api, app_tokens, door, enter, links, mailed, me, openid, owner};
 
 pub struct App {
     /// Shared with the helpers.
@@ -97,7 +97,10 @@ impl App {
             // As Authelia: keys are made for the address people sign in at.
             keys: Keys::new(&host, &cfg.origin)?,
             tokens: Tokens::new(key)?,
-            openid: cfg.openid.as_ref().map(openid::Apps::new).transpose()?,
+            openid: {
+                let read = |o| openid::Apps::new(o, &cfg.always_both);
+                cfg.openid.as_ref().map(read).transpose()?
+            },
             notify: cfg.notify_url.as_deref().map(Notifier::new).transpose()?,
             accounts: std::sync::Mutex::default(),
             groups: cfg.groups()?,
@@ -193,6 +196,18 @@ impl App {
             self.rules.answer(&ask, proof)
         };
         let said = answer(s.map_or(&[], |s| s.groups.that_open()), proof);
+        // Nothing eases such an app, a rule neither. What anybody may open there without signing in stays open.
+        if proof == Proof::One
+            && self
+                .cfg
+                .always_both_sites()
+                .iter()
+                .any(|h| h.eq_ignore_ascii_case(host))
+        {
+            let groups = s.map_or(&[][..], |s| s.groups.that_open());
+            let enough = said == Answer::Open && answer(groups, Proof::None) != Answer::Open;
+            return if enough { Answer::SecondFactor } else { said };
+        }
         let Some(s) = s.filter(|s| said == Answer::SecondFactor && !s.groups.eased().is_empty()) else {
             return said;
         };
@@ -211,10 +226,21 @@ impl App {
         all.filter(move |c| c.opens.iter().any(|o| o.group == group))
     }
 
-    /// Whether anything this group opens asks for both factors.
-    pub fn both(&self, group: &str) -> bool {
-        let mut opens = self.clients_for(group).flat_map(|c| &c.opens);
-        self.rules.both(group) || opens.any(|o| o.group == group && o.both)
+    /// Whether anything this group opens asks for both factors, and would do with a password if the owner says so.
+    pub fn may_ease(&self, group: &str) -> bool {
+        let all = self.clients_for(group).filter(|c| !c.always_both);
+        let mut opens = all.flat_map(|c| &c.opens);
+        self.rules.both(group, &self.cfg.always_both_sites()) || opens.any(|o| o.group == group && o.both)
+    }
+
+    /// What this group opens that asks for both whatever the owner says, as the pages call it.
+    pub fn always_both(&self, group: &str) -> Vec<String> {
+        let its = |b: &&AlwaysBoth| {
+            self.clients_for(group).any(|c| b.clients.contains(&c.id))
+                || b.sites.iter().any(|h| self.rules.reaches(group, h))
+        };
+        let all = self.cfg.always_both.iter().filter(its);
+        all.map(|b| b.app.clone()).collect()
     }
 
     /// To the second factor, and back to this page of ours.
@@ -272,6 +298,7 @@ pub fn router(app: Shared) -> Router {
         .route("/keys/remove", post(me::key_remove))
         .route("/switching", post(me::switching))
         .route("/again", get(me::again_page).post(me::again))
+        .route("/mailed", get(mailed::page).post(mailed::give))
         .route("/again/key/ask", post(me::again_key_ask))
         .route("/again/key", post(me::again_key))
         .route("/devices", get(me::devices))
