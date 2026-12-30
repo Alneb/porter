@@ -10,6 +10,20 @@ In this order; the first that an app can do is the one to use:
 
 Not done: opening a site for an address (IP) for some hours after signing in from it. On mobile networks many strangers share one.
 
+## Ways to send an app token
+The page that shows a new token has these with examples filled in, and the list of tokens has them without the token. Nothing else is taken, `Bearer` neither.
+
+| Way | What to give the app | For |
+|---|---|---|
+| Header | `X-Latchkey-Token: lk_…` | scripts, and apps with a field for headers; an `Authorization` header of the app's own still reaches the site |
+| Name and password (HTTP Basic) | name `token`, password `lk_…` | apps with those fields for the server; not together with an `Authorization` header of the app's own |
+| Address | `https://token:lk_…@files.example.org/` | programs that only take an address; it ends up in histories and logs |
+
+The last two only for tokens with "As a password" ticked. An app that sends the password only after being asked for it (a 401 with
+`WWW-Authenticate`) gets the sign-in page with the nginx of [CONFIG.md](CONFIG.md), which never asks. nginx has to know the header too, and only sites
+with its `@token` part take tokens. `X-Porter-Token` is read as well, where nginx looks for it.
+The examples come from `ways` in `crates/web/src/tokens.rs`, and a test sends each of them to the check.
+
 ## Apps with screens of their own for signing in
 Some apps have their own screens and make the calls of Authelia's web page. Porter answers the same ones (`api.rs`, as in 4.39.28):
 `/api/state`, `configuration`, `user/info`, `firstfactor`, `firstfactor/passkey`, `secondfactor/webauthn`, `secondfactor/totp`, `logout`.

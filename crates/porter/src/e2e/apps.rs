@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! Apps: with a token, through OpenID Connect, by themselves, and porter's own helpers.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use super::*;
 
 #[tokio::test]
@@ -115,6 +118,57 @@ async fn an_app_with_a_token() {
     assert_eq!(ask(good, "GET").await.status, 403, "no more than ana may now");
     p.sql("UPDATE people SET state = 'paused' WHERE id = 'a1'").await;
     assert_eq!(ask(good, "GET").await.status, 401);
+}
+
+/// The page's own examples, sent as the programs they are for would send them.
+#[tokio::test]
+async fn every_way_the_page_shows_gets_in() {
+    let p = porter().await;
+    let mut b = p.browser(AWAY);
+    b.sign_in("ana", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    for basic in [true, false] {
+        let mut form = vec![
+            ("name", "Phone"),
+            ("hosts", "photos.example.org"),
+            ("paths", "/dav/"),
+            ("days", "30"),
+        ];
+        if basic {
+            form.push(("basic", "1"));
+        }
+        let page = b.send("/tokens/new", "/tokens/new", &form).await.body;
+        let token = page[page.find("lk_").unwrap()..].split('"').next().unwrap();
+        let w = web::tokens::ways("photos.example.org", "/dav/", token);
+
+        let header = |s: &str| s.split_once(": ").map(|(k, v)| (k.to_string(), v.to_string())).unwrap();
+        let password = |s: &str| ("Authorization".to_string(), format!("Basic {}", STANDARD.encode(s)));
+        let quoted = |s: &str, n: usize| s.split('\'').nth(n).unwrap().to_string();
+        let (pair, at) = w.address.strip_prefix("https://").unwrap().split_once('@').unwrap();
+        let url = quoted(&w.curl_header, 3);
+        for (shown, (name, value), url, as_password) in [
+            (&w.header, header(&w.header), url.clone(), false),
+            (&w.curl_header, header(&quoted(&w.curl_header, 1)), url, false),
+            (
+                &w.curl_password,
+                password(&quoted(&w.curl_password, 1)),
+                quoted(&w.curl_password, 3),
+                true,
+            ),
+            (&w.address, password(pair), format!("https://{at}"), true),
+        ] {
+            let works = basic || !as_password;
+            assert_eq!(page.contains(shown.as_str()), works, "{shown}");
+            let r = Request::builder()
+                .uri("/tokens/_/verify")
+                .header("x-real-ip", AWAY)
+                .header("x-original-url", url)
+                .header("x-original-method", "GET")
+                .header(name, value);
+            let status = p.send(r, String::new()).await.status;
+            assert_eq!(status, if works { 204 } else { 401 }, "{shown}");
+        }
+    }
 }
 
 #[tokio::test]

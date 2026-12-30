@@ -73,12 +73,12 @@ Take the cookie `__Secure-porter-site` out before passing a request to an app: i
 
 Links hold a code after the `?`. Leave the query out of nginx's log for porter's own address.
 
-A request with an app token (`X-Porter-Token`, or `Authorization: Basic` with the name `token`) is asked about at `/tokens/_/verify`, with the same
+A request with an app token (`X-Latchkey-Token`, which the pages tell people to use, `X-Porter-Token`, or `Authorization: Basic` with the name `token`) is asked about at `/tokens/_/verify`, with the same
 three headers. 204 is yes, 401 an unknown token, 403 one that is not for this. Take the token out before the app sees it. In `http`:
 
 ```nginx
 map $http_authorization $basic_token { default ""; "~^Basic dG9rZW46bGtf" 1; }                        # "token:lk_"
-map "$http_x_porter_token$basic_token" $has_token { "" ""; default 1; }
+map "$http_x_latchkey_token$http_x_porter_token$basic_token" $has_token { "" ""; default 1; }
 map $basic_token $app_authorization { default $http_authorization; 1 ""; }
 ```
 
@@ -89,6 +89,7 @@ error_page 418 = @token;
 location / { if ($has_token) { return 418; }  ... }      # what is above
 location @token {
     auth_request /_porter_token;                          # as /_porter, with proxy_pass .../tokens/_/verify
+    proxy_set_header X-Latchkey-Token "";
     proxy_set_header X-Porter-Token "";
     proxy_set_header Authorization $app_authorization;
     proxy_pass http://app:8080;

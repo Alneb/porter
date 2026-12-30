@@ -47,6 +47,7 @@ pub async fn list(m: Me) -> Answered {
         paths: k.limits.paths.join(", "),
         read_only: k.limits.read_only,
         home_only: k.limits.home_only,
+        basic: k.limits.basic,
         used: k.used,
         until: k.until,
     });
@@ -126,7 +127,7 @@ pub async fn new(m: Me, Form(f): Form<Sent>) -> Answered {
         Ok(text)
     };
     match a.store.change(work).await {
-        Ok(text) => m.v.ok(pages::made(&m.v.look, &f.name, &text)),
+        Ok(text) => m.v.ok(pages::made(&m.v.look, &making, &text)),
         Err(e) => match e.downcast_ref::<No>() {
             None => Err(e.into()),
             Some(No::Host) => again(t(

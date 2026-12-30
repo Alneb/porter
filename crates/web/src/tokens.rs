@@ -4,7 +4,14 @@
 use maud::{Markup, html};
 
 use crate::me::day;
-use crate::{Look, Width, act, back_to, bad, hidden, page};
+use crate::{Look, Width, act, back_to, bad, encode, hidden, page};
+
+/// The header a token comes in. nginx has to look for the same one (docs/CONFIG.md).
+pub const HEADER: &str = "X-Latchkey-Token";
+/// The name that goes with a token where the token is the password.
+pub const NAME: &str = "token";
+/// Stands for a token on a page that is not showing a new one.
+const LATER: &str = "lk_…";
 
 #[derive(Debug, Clone)]
 pub struct Token {
@@ -14,6 +21,8 @@ pub struct Token {
     pub paths: String,
     pub read_only: bool,
     pub home_only: bool,
+    /// Works as a password too, not only in the header.
+    pub basic: bool,
     pub used: Option<i64>,
     pub until: i64,
 }
@@ -30,8 +39,13 @@ pub fn list(l: &Look, all: &[Token]) -> Markup {
     let limits = |k: &Token| {
         let read = k.read_only.then(|| t("read only", "solo lectura").to_string());
         let home = k.home_only.then(|| t("home only", "solo en casa").to_string());
+        let header = (!k.basic).then(|| t("header only", "solo cabecera").to_string());
         let paths = (!k.paths.is_empty()).then(|| k.paths.clone());
-        [paths, read, home].into_iter().flatten().collect::<Vec<_>>().join(", ")
+        [paths, read, home, header]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     page(
         l,
@@ -53,6 +67,12 @@ pub fn list(l: &Look, all: &[Token]) -> Markup {
                     td.right { (act(l, "/tokens/revoke", &k.id, t("Revoke", "Anular"), "link bad")) }
                 } }
             } } } }
+            details.how { summary { (t("How to use a token", "Cómo usar una clave")) }
+                p { (t("A token is shown only once, when it is made: here", "Una clave solo se muestra una vez, al crearla: aquí")) " "
+                    span.mono { (LATER) } " " (t("stands for yours. If you no longer have it, make another one and revoke the old one. One marked “header only” works only in a header.",
+                        "ocupa el lugar de la tuya. Si ya no la tienes, crea otra y anula la antigua. Una marcada «solo cabecera» solo sirve en una cabecera.")) }
+                (how(l, &Making::default(), LATER))
+            }
         },
     )
 }
@@ -109,7 +129,7 @@ pub fn new(l: &Look, f: &Making, say: Option<&str>) -> Markup {
                 fieldset { legend { (t("Limits", "Límites")) }
                     (tick("read_only", f.read_only, t("Read only", "Solo lectura"), t("It can fetch, but not change anything.", "Puede leer, pero no cambiar nada.")))
                     (tick("home_only", f.home_only, t("Only at home", "Solo en casa"), t("Refused from any other network.", "Rechazada desde cualquier otra red.")))
-                    (tick("basic", f.basic, t("As a password", "Como contraseña"), t("For apps that ask for a name and a password.", "Para apps que piden nombre y contraseña.")))
+                    (tick("basic", f.basic, t("As a password", "Como contraseña"), t("For apps that ask for a name and a password. Without this, only a header works.", "Para apps que piden nombre y contraseña. Sin esto, solo sirve en una cabecera.")))
                     (tick("identity", f.identity, t("Tell the app it is you", "Decir a la app que eres tú"), t("Some apps then sign you in.", "Algunas apps entran entonces con tu cuenta."))) }
                 label.field { (t("Ends after", "Caduca en")) select name="days" {
                     @for (d, en, es) in [("90", "90 days", "90 días"), ("30", "30 days", "30 días"), ("365", "a year", "un año"), ("7", "a week", "una semana")] { option value=(d) selected[f.days == d] { (t(en, es)) } }
@@ -120,21 +140,146 @@ pub fn new(l: &Look, f: &Making, say: Option<&str>) -> Markup {
     )
 }
 
-pub fn made(l: &Look, name: &str, token: &str) -> Markup {
+/// What the pages tell people to type. The tests send these same lines to the check.
+#[derive(Debug)]
+pub struct Ways {
+    /// The whole header, name and value.
+    pub header: String,
+    pub curl_header: String,
+    pub curl_password: String,
+    pub address: String,
+}
+
+/// Nothing in them needs more than these quotes: a token and a host are plain letters, and the path is encoded.
+pub fn ways(host: &str, path: &str, token: &str) -> Ways {
+    let at = format!("{host}{}", encode(path));
+    Ways {
+        header: format!("{HEADER}: {token}"),
+        curl_header: format!("curl -H '{HEADER}: {token}' 'https://{at}'"),
+        curl_password: format!("curl -u '{NAME}:{token}' 'https://{at}'"),
+        address: format!("https://{NAME}:{token}@{at}"),
+    }
+}
+
+/// A site for the examples, and what in it has to be replaced, if no real one is known.
+fn site(l: &Look, hosts: &str) -> (String, Option<String>) {
+    let mut all = hosts.split_whitespace();
+    let word = l.lang.t("SITE", "SITIO");
+    let Some(first) = all.clone().next() else {
+        let whole = format!("{word}.example.org");
+        return (whole.clone(), Some(whole));
+    };
+    match all.find(|h| !h.starts_with("*.")) {
+        Some(real) => (real.to_ascii_lowercase(), None),
+        None => (first.to_ascii_lowercase().replacen('*', word, 1), Some(word.into())),
+    }
+}
+
+/// Every way to use a token that porter's check takes, with examples.
+fn how(l: &Look, f: &Making, token: &str) -> Markup {
     let t = |en, es| l.lang.t(en, es);
+    let (host, replace) = site(l, &f.hosts);
+    let w = ways(&host, f.paths.split_whitespace().next().unwrap_or("/"), token);
+    let example = t("Example with curl", "Ejemplo con curl");
+    html! {
+        @if let Some(word) = replace {
+            p { (t("In the examples, put your site in place of", "En los ejemplos, pon tu sitio en lugar de")) " " span.mono { (word) } "." }
+        }
+        h3 { (t("In a header", "En una cabecera")) }
+        p { (t("The best way, for scripts and for apps with a field for headers of your own (“custom headers”). The app’s own sign-in still works beside it.",
+            "La mejor forma, para scripts y para apps con un campo para cabeceras propias («custom headers»). El acceso propio de la app sigue funcionando a la vez.")) }
+        p { (t("Header name:", "Nombre de la cabecera:")) " " span.mono { (HEADER) } ". "
+            (t("Value: the token. A field for a “Bearer” token does not work.", "Valor: la clave. Un campo para una clave «Bearer» no sirve.")) }
+        (crate::copy(l, t("Header", "Cabecera"), &w.header))
+        (crate::copy(l, example, &w.curl_header))
+        p.muted { (t("A command typed in a terminal stays in its history, with the token.", "Una orden escrita en una terminal queda en su historial, con la clave.")) }
+        @if f.basic {
+            h3 { (t("As a name and a password", "Como nombre y contraseña")) }
+            p { (t("For apps with fields for a name and a password for the server (“HTTP” or “Basic”), as many for files, calendars or feeds have. Not for the sign-in screen of the site itself.",
+                "Para apps con campos de nombre y contraseña del servidor («HTTP» o «Basic»), como muchas de archivos, calendarios o noticias. No para la pantalla de acceso del propio sitio.")) }
+            p { (t("Name:", "Nombre:")) " " span.mono { (NAME) } (t(", this very word and not your own name. Password: the whole token, with its", ", esta misma palabra y no tu nombre. Contraseña: la clave entera, con su")) " "
+                span.mono { "lk_" } "." }
+            (crate::copy(l, example, &w.curl_password))
+            p.muted { (t("This stays in the history too. With only", "También queda en el historial. Con solo")) " " span.mono { "-u " (NAME) } (t(", curl asks for the token instead.", ", curl te pide la clave.")) }
+            p { (t("An app that already sends a password or key of its own in the “Authorization” header cannot send this as well: use the header above.",
+                "Una app que ya envía una contraseña o clave propia en la cabecera «Authorization» no puede enviar también esta: usa la cabecera de arriba.")) }
+            h3 { (t("Inside the address", "Dentro de la dirección")) }
+            p { (t("For programs that only take an address. It is the same name and password, written into it. A browser shows the sign-in page instead.",
+                "Para programas que solo aceptan una dirección. Son el mismo nombre y contraseña, escritos en ella. Un navegador muestra en cambio la página de acceso.")) }
+            (crate::copy(l, t("Address", "Dirección"), &w.address))
+            p.muted { (t("Addresses end up in histories and logs, and the token with them. Use this only if nothing else works.",
+                "Las direcciones acaban en historiales y registros, y la clave con ellas. Úsalo solo si no hay otra forma.")) }
+        } @else {
+            p { (t("This token does not work as a password: “As a password” was not ticked.", "Esta clave no sirve como contraseña: no se marcó «Como contraseña».")) }
+        }
+        h3 { (t("If it does not get in", "Si no entra")) }
+        p { (t("If the sign-in page comes back, the app did not send the token with its request, or that site does not take tokens. “401” means a wrong or ended token, or a header-only one used as a password. “403” means something outside its limits.",
+            "Si aparece la página de acceso, la app no envió la clave con su petición, o ese sitio no acepta claves. «401» es una clave equivocada o caducada, o una de solo cabecera usada como contraseña. «403» es algo fuera de sus límites.")) }
+    }
+}
+
+pub fn made(l: &Look, f: &Making, token: &str) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let list = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(", ");
     page(
         l,
         Width::Wide,
         t("Your token", "Tu clave"),
         html! {
-            h1 { (name) }
+            h1 { (f.name) }
             div.say { p { strong { (t("Copy it now.", "Cópiala ahora.")) } " " (t("It is not shown again.", "No se vuelve a mostrar.")) } }
-            div.form {
-                (crate::copy(l, t("Token", "Clave"), token))
-                p.muted { (t("In an app that asks for a name and a password: the name is", "En una app que pide nombre y contraseña: el nombre es")) " "
-                    span.mono { "token" } (t(", and the password is this.", " y la contraseña es esta.")) }
-                a.btn href="/tokens" { (t("Done", "Hecho")) }
+            div.form { (crate::copy(l, t("Token", "Clave"), token)) }
+            section.how {
+                h2 { (t("How to use it", "Cómo usarla")) }
+                p { (t("It opens only", "Solo abre")) " " (list(&f.hosts))
+                    @if !list(&f.paths).is_empty() { (t(", below", ", bajo")) " " (list(&f.paths)) } "."
+                    @if f.read_only { " " (t("It can read, but not change or upload anything.", "Puede leer, pero no cambiar ni subir nada.")) }
+                    @if f.home_only { " " (t("It works only from the home network.", "Solo funciona desde la red de casa.")) }
+                    " " (t("It ends after", "Caduca a los")) " " (f.days) " " (t("days, or before if you revoke it or change your password.",
+                        "días, o antes si la anulas o cambias tu contraseña.")) }
+                (how(l, f, token))
             }
+            a.btn href="/tokens" { (t("Done", "Hecho")) }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Lang;
+
+    #[test]
+    fn examples_name_a_real_site_or_say_what_to_replace() {
+        let making = |hosts: &str| Making {
+            name: "Phone".into(),
+            hosts: hosts.into(),
+            paths: "/música/ /dav/".into(),
+            ..Making::default()
+        };
+        let l = Look::default();
+        let p = made(&l, &making("*.example.org Files.example.org"), "lk_x").into_string();
+        assert!(p.contains("https://token:lk_x@files.example.org/m%C3%BAsica/") && !p.contains("SITE"));
+        let l = Look {
+            lang: Lang::Es,
+            ..Look::default()
+        };
+        let p = made(&l, &making("*.example.org"), "lk_x").into_string();
+        assert!(p.contains("https://token:lk_x@SITIO.example.org/") && p.contains("en lugar de"));
+    }
+
+    #[test]
+    fn the_list_says_how_without_a_token() {
+        for lang in [Lang::En, Lang::Es] {
+            let l = Look {
+                lang,
+                ..Look::default()
+            };
+            let p = list(&l, &[]).into_string();
+            let w = ways(&site(&l, "").0, "/", LATER);
+            for line in [&w.header, &w.curl_header, &w.curl_password, &w.address] {
+                assert!(p.contains(line.as_str()), "{line}");
+            }
+        }
+    }
 }
