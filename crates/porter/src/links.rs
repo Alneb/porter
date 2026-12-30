@@ -131,8 +131,8 @@ pub async fn join(v: Visit, Form(f): Form<Sent>) -> Answered {
                 Some(No::Link) => Ok(gone(&v)),
                 Some(No::NameTaken) => again(t("That name is taken.", "Ese nombre ya está cogido.")),
                 Some(No::BadName) => again(t(
-                    "Small letters and numbers only, at least two.",
-                    "Solo letras minúsculas y números, al menos dos.",
+                    "Small letters only, at least two; numbers if you like.",
+                    "Solo letras minúsculas, al menos dos; números si quieres.",
                 )),
                 Some(No::BadEmail) => again(t("That is not an email address.", "Eso no es un correo.")),
                 _ => Err(e.into()),

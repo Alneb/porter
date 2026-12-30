@@ -562,7 +562,7 @@ pub fn join(l: &Look, code: &str, j: &Join, name: &str, typed: &str, say: Option
             (bad(say))
             form method="post" action="/join" { (hidden(l, "")) input type="hidden" name="code" value=(code);
                 label.field { (t("Pick a name", "Elige un nombre")) input name="name" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required value=(name);
-                    small { (t("Small letters and numbers. You sign in with it.", "Letras minúsculas y números. Con él entrarás.")) } }
+                    small { (t("Small letters; numbers if you like. You sign in with it.", "Letras minúsculas; números si quieres. Con él entrarás.")) } }
                 label.field { (t("Pick a password", "Elige una contraseña")) input name="password" type="password" autocomplete="new-password" maxlength="1024" required;
                     small { (t("At least 10 characters. A few unrelated words work well.", "Al menos 10 caracteres. Unas cuantas palabras sin relación van bien.")) } }
                 (again(l))
