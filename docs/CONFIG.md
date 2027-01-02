@@ -9,7 +9,7 @@ in `people` is taken by somebody who was invited or removed: `serve` then leaves
 - `home`: your own networks, never the router's own address. From there switching account may ask for nothing, a first key or code can be
   set up, app tokens marked "home only" work, and, with `people_at_home_only`, the owner's pages open.
 - `sessions`: in seconds.
-- `mail`: a server that speaks TLS from the first byte (port 465, not 587). Without this section every link is shown instead of sent.
+- `mail`: a server that speaks TLS from the first byte (port 465, not 587). Without this section every link is shown instead of sent, and nobody hears that an app token ends soon.
 - `notify_url`: where the owner is told what needs them: somebody waits to be let in, an invite was used, many wrong tries on one account, the
   owner's own account in a new browser, somebody deleted their account. One POST of `{"title", "body"}` for [Apprise](https://github.com/caronc/apprise-api).
 - `people`: accounts that must exist, like Authelia's users file. Their groups follow it at every start. The email and the password

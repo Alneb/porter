@@ -472,7 +472,7 @@ async fn a_new_password_ends_what_the_old_one_began() {
     let sent = p.letters().await;
     let link = link_in(&sent.last().unwrap().text, "confirm");
     p.sql(
-        "INSERT INTO tokens VALUES ('t', x'00', 'a1', 'x', 'photos.example.org', '', 0, 0, 0, 0, 0, 9000000000, NULL)",
+        "INSERT INTO tokens VALUES ('t', x'00', 'a1', 'x', 'photos.example.org', '', 0, 0, 0, 0, 0, 9000000000, NULL, 0)",
     )
     .await;
     let mut ana = p.browser(HOME);

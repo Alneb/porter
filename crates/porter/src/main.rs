@@ -130,7 +130,7 @@ async fn serve(file: &Path) -> Result<()> {
     tell::next(&last).await.map(drop)
 }
 
-/// Every hour: what no longer matters is deleted.
+/// Every hour: what no longer matters is deleted, and people hear which of their app tokens end soon.
 async fn tidy(app: std::sync::Arc<app::App>) {
     loop {
         let now = app::now();
@@ -139,13 +139,16 @@ async fn tidy(app: std::sync::Arc<app::App>) {
             signin::tries::forget_old(t, now)?;
             oidc::forget_old(t, now)?;
             t.execute("DELETE FROM links WHERE until <= ?1", [now])?;
-            t.execute("DELETE FROM tokens WHERE until <= ?1", [now])?;
+            tokens::forget_old(t, now)?;
             t.execute("DELETE FROM known WHERE until <= ?1", [now])?;
             t.execute("DELETE FROM log WHERE at <= ?1", [now - 90 * store::DAY])?;
             Ok(())
         };
         if let Err(e) = app.store.change(work).await {
             tracing::error!("tidying up: {e:#}");
+        }
+        if let Err(e) = app_tokens::remind(&app, now).await {
+            tracing::error!("telling whose app tokens end soon: {e:#}");
         }
         tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
     }

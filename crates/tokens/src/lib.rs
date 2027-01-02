@@ -17,6 +17,10 @@ const ID: usize = 12;
 const SECRET: usize = 43;
 pub const MOST: i64 = 50;
 pub const DAYS: i64 = 365;
+/// An ended one opens nothing, but can still be renewed for this long.
+pub const KEPT: i64 = 30 * store::DAY;
+/// Its person hears of its end this long before, and again the day before.
+pub const SOON: i64 = 7 * store::DAY;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Limits {
@@ -56,6 +60,8 @@ pub enum No {
     BadPath,
     BadDays,
     TooMany,
+    /// Revoked, or ended too long ago.
+    Gone,
 }
 
 impl fmt::Display for No {
@@ -97,6 +103,22 @@ fn check_limits(l: &Limits) -> Result<(), No> {
     Ok(())
 }
 
+/// One more that works: may they?
+fn room(t: &Transaction, person: &str, now: i64) -> Result<()> {
+    let q = "SELECT count(*) FROM tokens WHERE person = ?1 AND until > ?2";
+    let have: i64 = t.query_row(q, params![person, now], |r| r.get(0))?;
+    if have >= MOST { Err(No::TooMany.into()) } else { Ok(()) }
+}
+
+/// What to count as told already: nobody needs to hear in the same week that what they just made ends.
+fn told(days: i64) -> i64 {
+    match days {
+        ..=1 => 2,
+        2..=14 => 1,
+        _ => 0,
+    }
+}
+
 /// Returns the token's text: shown once, stored nowhere.
 pub fn make(t: &Transaction, person: &str, name: &str, l: &Limits, days: i64, place: &str, now: i64) -> Result<String> {
     let name = name.trim();
@@ -107,24 +129,18 @@ pub fn make(t: &Transaction, person: &str, name: &str, l: &Limits, days: i64, pl
         return Err(No::BadDays.into());
     }
     check_limits(l)?;
-    let have: i64 = {
-        let q = "SELECT count(*) FROM tokens WHERE person = ?1 AND until > ?2";
-        t.query_row(q, params![person, now], |r| r.get(0))?
-    };
-    if have >= MOST {
-        return Err(No::TooMany.into());
-    }
+    room(t, person, now)?;
     let (mut id, mut secret) = ([0u8; ID / 2], [0u8; 32]);
     store::random(&mut id)?;
     store::random(&mut secret)?;
     let (id, secret) = (hex::encode(id), URL_SAFE_NO_PAD.encode(secret));
     let lower = |v: &[String]| v.join("\n").to_ascii_lowercase();
     t.execute(
-        "INSERT INTO tokens (id, hash, person, name, hosts, paths, read_only, home_only, basic, identity, created, until)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO tokens (id, hash, person, name, hosts, paths, read_only, home_only, basic, identity, created, until, told)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             id, store::hash(&secret), person, name, lower(&l.hosts), l.paths.join("\n"), l.read_only, l.home_only,
-            l.basic, l.identity, now, now + days * store::DAY
+            l.basic, l.identity, now, now + days * store::DAY, told(days)
         ],
     )?;
     note(t, now, person, Kind::Apps, &format!("made the app token {name}"), place)?;
@@ -153,12 +169,55 @@ fn read(r: &store::sqlite::Row) -> store::sqlite::Result<Token> {
     })
 }
 
+/// Also those that ended lately.
 pub fn of(t: &Transaction, person: &str, now: i64) -> Result<Vec<Token>> {
     let q =
         format!("SELECT {COLUMNS} FROM tokens k WHERE k.person = ?1 AND k.until > ?2 ORDER BY k.created DESC, k.id");
     let mut q = t.prepare_cached(&q)?;
-    let all = q.query_map(params![person, now], read)?;
+    let all = q.query_map(params![person, now - KEPT], read)?;
     Ok(all.collect::<Result<_, _>>()?)
+}
+
+/// The same token, for `days` from now. Its text stays as it is, so nothing changes in the app that has it.
+pub fn renew(t: &Transaction, person: &str, id: &str, days: i64, place: &str, now: i64) -> Result<()> {
+    if !(1..=DAYS).contains(&days) {
+        return Err(No::BadDays.into());
+    }
+    let k = of(t, person, now)?.into_iter().find(|k| k.id == id).ok_or(No::Gone)?;
+    if k.until <= now {
+        room(t, person, now)?;
+    }
+    let q = "UPDATE tokens SET until = ?3, told = ?4 WHERE id = ?1 AND person = ?2";
+    t.execute(q, params![id, person, now + days * store::DAY, told(days)])?;
+    let what = format!("renewed the app token {} for {days} days", k.name);
+    note(t, now, person, Kind::Apps, &what, place)
+}
+
+/// Whose tokens end soon without their having heard of it.
+pub fn to_tell(t: &Transaction, now: i64) -> Result<Vec<String>> {
+    let q = "SELECT DISTINCT k.person FROM tokens k JOIN people p ON p.id = k.person
+             WHERE k.until > ?1 AND ((k.until <= ?1 + ?2 AND k.told < 1) OR (k.until <= ?1 + ?3 AND k.told < 2))
+               AND p.state = 'active' AND (p.until IS NULL OR p.until > ?1) ORDER BY k.person";
+    let mut q = t.prepare_cached(q)?;
+    let all = q.query_map([now, SOON, store::DAY], |r| r.get(0))?;
+    Ok(all.collect::<Result<_, _>>()?)
+}
+
+/// All of this person's that end within a week, the first to end first; from now on they have heard of them.
+pub fn tell(t: &Transaction, person: &str, now: i64) -> Result<Vec<Token>> {
+    let mut all = of(t, person, now)?;
+    all.retain(|k| k.until > now && k.until <= now + SOON);
+    all.sort_by_key(|k| k.until);
+    let q = "UPDATE tokens SET told = CASE WHEN until <= ?2 + ?4 THEN 2 ELSE 1 END
+             WHERE person = ?1 AND until > ?2 AND until <= ?2 + ?3";
+    t.execute(q, params![person, now, SOON, store::DAY])?;
+    Ok(all)
+}
+
+/// Every hour.
+pub fn forget_old(t: &Transaction, now: i64) -> Result<()> {
+    t.execute("DELETE FROM tokens WHERE until <= ?1", [now - KEPT])?;
+    Ok(())
 }
 
 pub fn revoke(t: &Transaction, person: &str, id: &str, place: &str, now: i64) -> Result<bool> {
@@ -369,6 +428,59 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn renewed_and_told_of_its_end() {
+        const DAY: i64 = store::DAY;
+        let s = Store::memory().unwrap();
+        s.change(|t| {
+            t.execute(
+                "INSERT INTO people (id, name, state, created) VALUES ('a', 'ana', 'active', 0)",
+                [],
+            )?;
+            let text = make(t, "a", "Phone", &files(), 30, "", 0)?;
+            let id = of(t, "a", 0)?[0].id.clone();
+            assert!(to_tell(t, 23 * DAY - 1)?.is_empty());
+            assert_eq!(to_tell(t, 23 * DAY)?, ["a"], "a week before");
+            assert_eq!(tell(t, "a", 23 * DAY)?.len(), 1);
+            assert!(to_tell(t, 29 * DAY - 1)?.is_empty(), "once");
+            assert_eq!(to_tell(t, 29 * DAY)?, ["a"], "the day before");
+            tell(t, "a", 29 * DAY)?;
+            assert!(to_tell(t, 29 * DAY + 1)?.is_empty());
+
+            // Ended: it opens nothing, and comes back as it was.
+            let now = 31 * DAY;
+            assert!(find(t, &text, false, now)?.is_err() && to_tell(t, now)?.is_empty());
+            assert!(renew(t, "b", &id, 30, "", now).is_err(), "somebody else's");
+            for days in [0, 366] {
+                assert!(renew(t, "a", &id, days, "", now).is_err());
+            }
+            renew(t, "a", &id, 30, "", now)?;
+            let k = find(t, &text, false, now)?.unwrap();
+            assert_eq!((k.until, k.limits), (now + 30 * DAY, files()));
+            assert_eq!(to_tell(t, now + 23 * DAY)?, ["a"], "told again");
+            t.execute("UPDATE people SET state = 'paused'", [])?;
+            assert!(to_tell(t, now + 23 * DAY)?.is_empty());
+            t.execute("UPDATE people SET state = 'active'", [])?;
+
+            // For a week only: the mail a week before would come at once.
+            renew(t, "a", &id, 7, "", now)?;
+            assert!(to_tell(t, now + 1)?.is_empty());
+            assert_eq!(to_tell(t, now + 6 * DAY)?, ["a"]);
+
+            // Ended, with no place left for it.
+            let later = now + 8 * DAY;
+            for _ in 0..MOST {
+                make(t, "a", "x", &files(), 30, "", later)?;
+            }
+            assert!(renew(t, "a", &id, 30, "", later).is_err());
+            forget_old(t, now + 7 * DAY + KEPT)?;
+            assert!(of(t, "a", later)?.iter().all(|k| k.id != id));
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

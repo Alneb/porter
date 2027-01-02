@@ -24,6 +24,15 @@ The last two only for tokens with "As a password" ticked. An app that sends the 
 with its `@token` part take tokens. `X-Porter-Token` is read as well, where nginx looks for it.
 The examples come from `ways` in `crates/web/src/tokens.rs`, and a test sends each of them to the check.
 
+## When a token ends
+Its person gets a mail a week before and another the day before, at every confirmed address, one mail for all their tokens that end that week. Not
+for the week when it was made for two weeks or less. Porter looks every hour; without `mail` in the configuration, or a confirmed address, there is
+only the list, where the last day turns red. The mail is in the language of the pages they saw last, English if they have not been there since
+version 6 of the database.
+
+"Renew" in the list gives the same token more days, counted from that day, so nothing changes in the app. It asks for what making one asks for. An
+ended token opens nothing, but stays in the list and can be renewed for 30 days; then it is deleted. A revoked one is gone at once.
+
 ## Apps with screens of their own for signing in
 Some apps have their own screens and make the calls of Authelia's web page. Porter answers the same ones (`api.rs`, as in 4.39.28):
 `/api/state`, `configuration`, `user/info`, `firstfactor`, `firstfactor/passkey`, `secondfactor/webauthn`, `secondfactor/totp`, `logout`.

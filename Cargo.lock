@@ -1367,7 +1367,7 @@ dependencies = [
 
 [[package]]
 name = "inside"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -1394,7 +1394,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jellyfin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1716,7 +1716,7 @@ dependencies = [
 
 [[package]]
 name = "oidc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1848,7 +1848,7 @@ dependencies = [
 
 [[package]]
 name = "people"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "signin",
@@ -1974,7 +1974,7 @@ dependencies = [
 
 [[package]]
 name = "porter"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -2265,7 +2265,7 @@ dependencies = [
 
 [[package]]
 name = "rules"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "ipnet",
@@ -2638,7 +2638,7 @@ dependencies = [
 
 [[package]]
 name = "signin"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2721,7 +2721,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "chacha20poly1305",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "tokens"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3247,7 +3247,7 @@ dependencies = [
 
 [[package]]
 name = "web"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "maud",
 ]

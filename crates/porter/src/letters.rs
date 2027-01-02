@@ -26,6 +26,7 @@ pub enum Event<'a> {
     NewKey,
     KeyGone,
     NewToken,
+    TokenRenewed,
     Recovered,
     NewDevice,
     NewEmail,
@@ -167,6 +168,13 @@ pub fn warning(e: Event<'_>, l: Lang, name: &str, place: &str, site: Site<'_>) -
                 "Una app puede usar ahora tu cuenta con una clave propia, sin tu contraseña.",
             ),
         ),
+        Event::TokenRenewed => (
+            l.t("An app token was renewed", "Se ha renovado una clave de app"),
+            l.t(
+                "An app that uses your account with a token of its own can go on doing so for longer.",
+                "Una app que usa tu cuenta con una clave propia puede seguir haciéndolo más tiempo.",
+            ),
+        ),
         Event::Recovered => (
             l.t(
                 "Lost phones and keys were removed",
@@ -246,6 +254,60 @@ pub fn warning(e: Event<'_>, l: Lang, name: &str, place: &str, site: Site<'_>) -
         button,
         link: &format!("{}/{page}", site.origin),
         small: Vec::new(),
+    };
+    draft.letter(l, site)
+}
+
+/// App tokens that end soon, by name and last day, the first to end first. `page`: where to renew.
+pub fn ending(l: Lang, name: &str, all: &[(String, String)], page: &str, site: Site<'_>) -> Letter {
+    let one = all.len() == 1;
+    let pick = |a: [&'static str; 2], b: [&'static str; 2]| if one { l.t(a[0], a[1]) } else { l.t(b[0], b[1]) };
+    let title = pick(
+        ["An app token ends soon", "Una clave de app caduca pronto"],
+        ["App tokens end soon", "Varias claves de apps caducan pronto"],
+    );
+    let say = pick(
+        [
+            "After that day, the app or script that uses it no longer gets in.",
+            "Después de ese día, la app o el script que la usa dejará de entrar.",
+        ],
+        [
+            "After those days, the apps and scripts that use them no longer get in.",
+            "Después de esos días, las apps y scripts que las usan dejarán de entrar.",
+        ],
+    );
+    let account = (l.t("Account", "Cuenta"), name);
+    let draft = Draft {
+        title: title.into(),
+        say: say.into(),
+        facts: std::iter::once(account)
+            .chain(all.iter().map(|(k, day)| (&k[..], &day[..])))
+            .collect(),
+        ask: pick(
+            [
+                "Still in use? Renew it. The token stays the same, so nothing changes in the app:",
+                "¿La sigues usando? Renuévala. La clave es la misma, así que nada cambia en la app:",
+            ],
+            [
+                "Still in use? Renew them. The tokens stay the same, so nothing changes in the apps:",
+                "¿Las sigues usando? Renuévalas. Las claves son las mismas, así que nada cambia en las apps:",
+            ],
+        ),
+        button: pick(["Renew it", "Renovarla"], ["See my tokens", "Ver mis claves"]),
+        link: &format!("{}{page}", site.origin),
+        small: vec![
+            pick(
+                [
+                    "If you no longer need it, do nothing.",
+                    "Si ya no la necesitas, no hagas nada.",
+                ],
+                [
+                    "Do nothing for those you no longer need.",
+                    "Con las que ya no necesites, no hagas nada.",
+                ],
+            )
+            .into(),
+        ],
     };
     draft.letter(l, site)
 }
@@ -426,6 +488,10 @@ mod tests {
         all.push(code(l, "ana", "01234567", "203.0.113.7", SITE));
         all.push(warning(Event::NewPassword, l, "ana", "203.0.113.7", SITE));
         all.push(warning(Event::InApp("Films"), l, "ana", "203.0.113.7", SITE));
+        all.push(warning(Event::TokenRenewed, l, "ana", "203.0.113.7", SITE));
+        let two = [("Phone", "9 January 2027"), ("Calendar", "12 January 2027")].map(|(k, d)| (k.into(), d.into()));
+        all.push(ending(l, "ana", &two[..1], "/tokens/renew?id=0123456789ab", SITE));
+        all.push(ending(l, "ana", &two, "/tokens", SITE));
         all
     }
 

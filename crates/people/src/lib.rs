@@ -122,6 +122,21 @@ impl Person {
     }
 }
 
+/// The language of the pages they see, for mails that go out by themselves.
+pub fn speaks(t: &Transaction, id: &str, lang: &str) -> Result<()> {
+    t.execute(
+        "UPDATE people SET lang = ?2 WHERE id = ?1 AND lang IS NOT ?2",
+        [id, lang],
+    )?;
+    Ok(())
+}
+
+/// None: nothing is known of it yet.
+pub fn lang(t: &Transaction, id: &str) -> Result<Option<String>> {
+    let q = "SELECT lang FROM people WHERE id = ?1";
+    Ok(t.query_row(q, [id], |r| r.get(0)).optional()?.flatten())
+}
+
 pub fn get(t: &Transaction, id: &str) -> Result<Option<Person>> {
     let p = t
         .prepare_cached(

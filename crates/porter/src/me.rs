@@ -4,8 +4,8 @@
 
 use anyhow::Result;
 use axum::extract::{Form, FromRequestParts, Query};
-use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::http::{Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use signin::password::Checked;
 use signin::session::Cookies;
@@ -15,7 +15,7 @@ use web::me::{self, Device, Say};
 use web::sign::{Asks, Sorry};
 use web::{Tab, encode};
 
-use crate::answer::{Answered, Broke, json, no, to};
+use crate::answer::{Answered, Broke, json, no, to, to_signin};
 use crate::app::Shared;
 use crate::enter::{blocked, has, refused, second_by_code, second_by_key};
 use crate::letters::Event;
@@ -26,6 +26,9 @@ use crate::visitor::{Asked, Sent, Visit};
 /// What an owner does to other people needs one as recent as `OPEN` when it is sent: nothing filled in is lost there.
 pub const OPEN: i64 = 5 * 60;
 pub const SEND: i64 = 15 * 60;
+
+/// Pages a mail leads to: whoever has to sign in first comes back to them.
+pub const MAILED: [&str; 2] = ["/tokens", "/tokens/renew"];
 
 pub struct Me {
     pub v: Visit,
@@ -42,9 +45,16 @@ impl FromRequestParts<Shared> for Me {
     async fn from_request_parts(r: &mut Parts, a: &Shared) -> Result<Self, Response> {
         let mut v = Visit::from_request_parts(r, a).await.map_err(Broke::into_response)?;
         let (Some(s), Some(main)) = (v.session.clone(), v.main.clone()) else {
-            return Err(to("/signin"));
+            return Err(if r.method == Method::GET && MAILED.contains(&r.uri.path()) {
+                to_signin(&format!("{}{}", a.cfg.origin, r.uri))
+            } else {
+                to("/signin")
+            });
         };
         v.look.tab = Some(Tab::Me);
+        let (who, lang) = (s.person.clone(), v.look.lang.code());
+        let spoke = a.store.change(move |t| people::speaks(t, &who, lang)).await;
+        spoke.map_err(|e| Broke::from(e).into_response())?;
         let (code, keys) = has(a, &s.person).await.map_err(|e| Broke::from(e).into_response())?;
         Ok(Me { v, s, main, code, keys })
     }
@@ -419,7 +429,11 @@ pub async fn switching(m: Me, Form(f): Form<Sent>) -> Answered {
 }
 
 /// Where a fresh proof may lead: nowhere but these.
-pub fn then(rd: &str) -> &'static str {
+pub fn then(rd: &str) -> &str {
+    let id = rd.strip_prefix("/tokens/renew?id=");
+    if id.is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        return rd;
+    }
     [
         "/password/new",
         "/email",

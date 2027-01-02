@@ -41,6 +41,8 @@ what binds; a point is done when a test fails without it. "Nobody can break it" 
 15. Pausing, removing, a new password, "Sign out everywhere" and the owner's "End all" end sessions, refresh tokens, app tokens and waiting links at once. "Sign out
     everywhere" and "End all others" leave app tokens, and say so. Apps with sessions of their own are told if they can be (`logout`); the page names those that cannot. An access token that an app checks by itself lives five minutes more. At each refresh: person, pause, end date and rule are looked at again.
     An app token is asked about at every request: its owner's groups, `tokens_for` and the rules, as they are then.
+    Renewing one takes what making one takes: a second factor in this session, proved lately. Its owner gets a mail about it. What ends or revokes
+    tokens deletes them, the ended ones too, so none of those can be renewed.
 16. A reset never removes or skips the second factor and never adds a key. Nor do two
     in a row: for a week after one, only the owner can give a link that removes a second factor.
 

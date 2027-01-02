@@ -4,7 +4,7 @@
 use maud::{Markup, html};
 
 use crate::me::day;
-use crate::{Look, Width, act, back_to, bad, encode, hidden, page};
+use crate::{Lang, Look, Width, act, back_to, bad, encode, hidden, page};
 
 /// The header a token comes in. nginx has to look for the same one (docs/CONFIG.md).
 pub const HEADER: &str = "X-Latchkey-Token";
@@ -25,6 +25,16 @@ pub struct Token {
     pub basic: bool,
     pub used: Option<i64>,
     pub until: i64,
+    pub ends: Ends,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ends {
+    Later,
+    /// Its person has been told, or will be.
+    Soon,
+    /// It opens nothing, but can be renewed.
+    Already,
 }
 
 pub fn list(l: &Look, all: &[Token]) -> Markup {
@@ -63,15 +73,64 @@ pub fn list(l: &Look, all: &[Token]) -> Markup {
                     td data-l=(heads[1]) { (k.opens) }
                     td data-l=(heads[2]) { (limits(k)) }
                     td data-l=(heads[3]) { @match k.used { Some(at) => { (day(l, at)) } None => { (t("never", "nunca")) } } }
-                    td data-l=(heads[4]) { (day(l, k.until)) }
-                    td.right { (act(l, "/tokens/revoke", &k.id, t("Revoke", "Anular"), "link bad")) }
+                    td.soon[k.ends != Ends::Later] data-l=(heads[4]) { (day(l, k.until)) @if k.ends == Ends::Already { ", " (t("ended", "caducada")) } }
+                    td.right { a.link href=(renew_at(&k.id)) { (t("Renew", "Renovar")) } (act(l, "/tokens/revoke", &k.id, t("Revoke", "Anular"), "link bad")) }
                 } }
             } } } }
+            @if all.iter().any(|k| k.ends == Ends::Already) {
+                p.muted { (t("An ended token opens nothing. It can be renewed for 30 days, then it is deleted.",
+                    "Una clave caducada no abre nada. Se puede renovar durante 30 días; después se borra.")) }
+            }
             details.how { summary { (t("How to use a token", "Cómo usar una clave")) }
                 p { (t("A token is shown only once, when it is made: here", "Una clave solo se muestra una vez, al crearla: aquí")) " "
                     span.mono { (LATER) } " " (t("stands for yours. If you no longer have it, make another one and revoke the old one. One marked “header only” works only in a header.",
                         "ocupa el lugar de la tuya. Si ya no la tienes, crea otra y anula la antigua. Una marcada «solo cabecera» solo sirve en una cabecera.")) }
                 (how(l, &Making::default(), LATER))
+            }
+        },
+    )
+}
+
+/// How long one may last, the usual first.
+fn lasting(l: &Look, label: &str, days: &str) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    html! {
+        label.field { (label) select name="days" {
+            @for (d, en, es) in [("90", "90 days", "90 días"), ("30", "30 days", "30 días"), ("365", "a year", "un año"), ("7", "a week", "una semana")] { option value=(d) selected[days == d] { (t(en, es)) } }
+        } }
+    }
+}
+
+/// The page that renews this one.
+pub fn renew_at(id: &str) -> String {
+    format!("/tokens/renew?id={}", encode(id))
+}
+
+pub fn renew(l: &Look, k: &Token, days: &str, say: Option<&str>) -> Markup {
+    let t = |en, es| l.lang.t(en, es);
+    let title = match l.lang {
+        Lang::En => format!("Renew “{}”", k.name),
+        Lang::Es => format!("Renovar «{}»", k.name),
+    };
+    let ends = if k.ends == Ends::Already {
+        t("It ended on", "Caducó el")
+    } else {
+        t("It ends on", "Caduca el")
+    };
+    page(
+        l,
+        Width::Wide,
+        &title,
+        html! {
+            (back_to("/tokens", t("App tokens", "Claves de apps")))
+            h1 { (title) }
+            (bad(say))
+            p { (ends) " " (day(l, k.until)) ". " (t("The token itself stays the same: nothing has to be changed in the app.",
+                "La clave sigue siendo la misma: no hay que cambiar nada en la app.")) }
+            form.form method="post" action="/tokens/renew" { (hidden(l, ""))
+                input type="hidden" name="id" value=(k.id);
+                (lasting(l, t("From today, it lasts", "Desde hoy, dura"), days))
+                button.btn.main { (t("Renew it", "Renovar")) }
             }
         },
     )
@@ -131,9 +190,7 @@ pub fn new(l: &Look, f: &Making, say: Option<&str>) -> Markup {
                     (tick("home_only", f.home_only, t("Only at home", "Solo en casa"), t("Refused from any other network.", "Rechazada desde cualquier otra red.")))
                     (tick("basic", f.basic, t("As a password", "Como contraseña"), t("For apps that ask for a name and a password. Without this, only a header works.", "Para apps que piden nombre y contraseña. Sin esto, solo sirve en una cabecera.")))
                     (tick("identity", f.identity, t("Tell the app it is you", "Decir a la app que eres tú"), t("Some apps then sign you in.", "Algunas apps entran entonces con tu cuenta."))) }
-                label.field { (t("Ends after", "Caduca en")) select name="days" {
-                    @for (d, en, es) in [("90", "90 days", "90 días"), ("30", "30 days", "30 días"), ("365", "a year", "un año"), ("7", "a week", "una semana")] { option value=(d) selected[f.days == d] { (t(en, es)) } }
-                } }
+                (lasting(l, t("Ends after", "Caduca en"), &f.days))
                 button.btn.main { (t("Make it", "Crear")) }
             }
         },

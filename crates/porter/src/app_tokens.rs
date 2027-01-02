@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 
-use axum::extract::{ConnectInfo, Form, State};
+use axum::extract::{ConnectInfo, Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
@@ -11,36 +11,29 @@ use base64::engine::general_purpose::STANDARD;
 use rules::{Answer, Ask, Proof};
 use store::Transaction;
 use tokens::{Limits, No};
+use web::Lang;
 use web::sign::{Sorry, sorry};
-use web::tokens::{self as pages, Making};
+use web::tokens::{self as pages, Ends, Making, renew_at};
 
 use crate::answer::{Answered, to};
 use crate::app::{Shared, now};
 use crate::door::{split, tell_who};
 use crate::enter::nowhere;
-use crate::letters::Event;
+use crate::letters::{self, Event};
+use crate::mail;
 use crate::me::{Me, OPEN, SEND, prove_first};
 use crate::visitor;
-use crate::visitor::Sent;
+use crate::visitor::{Asked, Sent};
 
 type Peer = ConnectInfo<SocketAddr>;
 
 /// Making and seeing tokens takes a second factor in this session: a token stands for both.
-fn both(m: &Me) -> Option<Response> {
-    m.s.second_at.is_none().then(|| m.v.app.second_for("/tokens"))
+fn both(m: &Me, page: &str) -> Option<Response> {
+    m.s.second_at.is_none().then(|| m.v.app.second_for(page))
 }
 
-pub async fn list(m: Me) -> Answered {
-    if !m.tokens() {
-        return nowhere(m.v).await;
-    }
-    let a = &m.v.app;
-    if let Some(r) = both(&m) {
-        return Ok(r);
-    }
-    let (person, now) = (m.s.person.clone(), m.v.now);
-    let all = a.store.change(move |t| tokens::of(t, &person, now)).await?;
-    let all = all.into_iter().map(|k| pages::Token {
+fn shown(k: tokens::Token, now: i64) -> pages::Token {
+    pages::Token {
         id: k.id,
         name: k.name,
         opens: k.limits.hosts.join(", "),
@@ -50,7 +43,25 @@ pub async fn list(m: Me) -> Answered {
         basic: k.limits.basic,
         used: k.used,
         until: k.until,
-    });
+        ends: match k.until - now {
+            ..=0 => Ends::Already,
+            1..=tokens::SOON => Ends::Soon,
+            _ => Ends::Later,
+        },
+    }
+}
+
+pub async fn list(m: Me) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
+    let a = &m.v.app;
+    if let Some(r) = both(&m, "/tokens") {
+        return Ok(r);
+    }
+    let (person, now) = (m.s.person.clone(), m.v.now);
+    let all = a.store.change(move |t| tokens::of(t, &person, now)).await?;
+    let all = all.into_iter().map(|k| shown(k, now));
     m.v.ok(pages::list(&m.v.look, &all.collect::<Vec<_>>()))
 }
 
@@ -58,7 +69,7 @@ pub async fn new_page(m: Me) -> Answered {
     if !m.tokens() {
         return nowhere(m.v).await;
     }
-    match both(&m) {
+    match both(&m, "/tokens") {
         Some(r) => Ok(r),
         None if !m.fresh(OPEN) => Ok(prove_first("/tokens/new")),
         None => m.v.ok(pages::new(&m.v.look, &Making::default(), None)),
@@ -70,7 +81,7 @@ pub async fn new(m: Me, Form(f): Form<Sent>) -> Answered {
         return nowhere(m.v).await;
     }
     let a = &m.v.app;
-    if let Some(r) = both(&m) {
+    if let Some(r) = both(&m, "/tokens") {
         return Ok(r);
     }
     if !m.fresh(SEND) {
@@ -152,6 +163,117 @@ pub async fn new(m: Me, Form(f): Form<Sent>) -> Answered {
             )),
         },
     }
+}
+
+/// One of this person's own. None: it was revoked, or ended too long ago.
+async fn mine(m: &Me, id: &str) -> Result<Option<pages::Token>, crate::answer::Broke> {
+    let (person, id, now) = (m.s.person.clone(), id.to_string(), m.v.now);
+    let all = m.v.app.store.change(move |t| tokens::of(t, &person, now)).await?;
+    Ok(all.into_iter().find(|k| k.id == id).map(|k| shown(k, now)))
+}
+
+pub async fn renew_page(m: Me, Query(q): Query<Asked>) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
+    let here = renew_at(&q.id);
+    if let Some(r) = both(&m, &here) {
+        return Ok(r);
+    }
+    let Some(k) = mine(&m, &q.id).await? else {
+        return Ok(to("/tokens"));
+    };
+    if !m.fresh(OPEN) {
+        return Ok(prove_first(&here));
+    }
+    let m = m.at(here);
+    m.v.ok(pages::renew(&m.v.look, &k, &Making::default().days, None))
+}
+
+/// Asks for as much as making one: it gives an app the same, for as long.
+pub async fn renew(m: Me, Form(f): Form<Sent>) -> Answered {
+    if !m.tokens() {
+        return nowhere(m.v).await;
+    }
+    let here = renew_at(&f.id);
+    if let Some(r) = both(&m, &here) {
+        return Ok(r);
+    }
+    let Some(k) = mine(&m, &f.id).await? else {
+        return Ok(to("/tokens"));
+    };
+    if !m.fresh(SEND) {
+        return Ok(prove_first(&here));
+    }
+    let m = m.at(here);
+    let again = |say| {
+        Ok(m.v.page(StatusCode::FORBIDDEN, pages::renew(&m.v.look, &k, &f.days, Some(say))))
+    };
+    if !m.v.good(&f) {
+        return again(sorry(&m.v.look, Sorry::Stale));
+    }
+    let (act, id, days) = (m.v.act(), k.id.clone(), f.days.parse().unwrap_or(0));
+    let work = move |t: &Transaction| {
+        act.still(t)?;
+        tokens::renew(t, &act.who, &id, days, &act.place, act.now)?;
+        act.warn(t, &act.who, Event::TokenRenewed)
+    };
+    let t = |en, es| m.v.look.lang.t(en, es);
+    match a_no(m.v.app.store.change(work).await)? {
+        None | Some(No::Gone) => Ok(to("/tokens")),
+        Some(No::TooMany) => again(t(
+            "You have too many. Revoke some first.",
+            "Tienes demasiadas. Anula alguna antes.",
+        )),
+        Some(_) => again(t(
+            "Something in the form is not right.",
+            "Algo del formulario no es correcto.",
+        )),
+    }
+}
+
+/// What was refused, apart from what broke.
+fn a_no(r: anyhow::Result<()>) -> anyhow::Result<Option<No>> {
+    match r {
+        Ok(()) => Ok(None),
+        Err(e) => e.downcast::<No>().map(Some),
+    }
+}
+
+/// Every hour: people hear of their tokens that end within a week, and again the day before. Somebody without a
+/// confirmed address is not marked as told: they hear of it once they have one.
+pub async fn remind(a: &Shared, now: i64) -> anyhow::Result<()> {
+    if a.cfg.mail.is_none() {
+        return Ok(());
+    }
+    for who in a.store.change(move |t| tokens::to_tell(t, now)).await? {
+        let app = a.clone();
+        let work = move |t: &Transaction| {
+            let (Some(p), to) = (people::get(t, &who)?, people::backup::mailboxes(t, &who)?) else {
+                return Ok(());
+            };
+            if to.is_empty() || !app.cfg.has_tokens(&p.groups) {
+                return Ok(());
+            }
+            let all = tokens::tell(t, &who, now)?;
+            let page = match &all[..] {
+                [] => return Ok(()),
+                [k] => renew_at(&k.id),
+                _ => "/tokens".into(),
+            };
+            let lang = Lang::from_code(people::lang(t, &who)?.as_deref());
+            let ends = |k: tokens::Token| (k.name, web::me::date(lang, k.until));
+            let all: Vec<_> = all.into_iter().map(ends).collect();
+            for to in &to {
+                let l = letters::ending(lang, &p.name, &all, &page, app.site());
+                mail::queue(t, &app.seal, to, l, now)?;
+            }
+            tracing::info!(person = %who, tokens = all.len(), "told that app tokens end soon");
+            Ok(())
+        };
+        a.store.change(work).await?;
+    }
+    Ok(())
 }
 
 pub async fn revoke(m: Me, Form(f): Form<Sent>) -> Answered {

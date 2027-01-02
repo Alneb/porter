@@ -21,12 +21,13 @@ pub use secret::{Seal, Secret, hash, hash_bytes, new_id, random};
 pub const DAY: i64 = 86400;
 
 /// One per version. A file that has gone out never changes: the next one is added.
-const SCHEMA: [&str; 5] = [
+const SCHEMA: [&str; 6] = [
     include_str!("schema.sql"),
     include_str!("version_2.sql"),
     include_str!("version_3.sql"),
     include_str!("version_4.sql"),
     include_str!("version_5.sql"),
+    include_str!("version_6.sql"),
 ];
 
 #[derive(Clone)]
@@ -204,7 +205,7 @@ mod tests {
                 "afilms|auser|bseries",
                 "what they had is remembered, also of who was removed with it"
             );
-            assert_eq!(one("SELECT CAST(user_version AS TEXT) FROM pragma_user_version")?, "5");
+            assert_eq!(one("SELECT CAST(user_version AS TEXT) FROM pragma_user_version")?, "6");
             Ok(())
         })
         .await

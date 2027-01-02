@@ -20,8 +20,12 @@ pub fn civil(at: i64) -> (i64, i64, i64) {
 }
 
 pub fn day(l: &Look, at: i64) -> String {
+    date(l.lang, at)
+}
+
+pub fn date(l: Lang, at: i64) -> String {
     let (y, m, d) = civil(at);
-    let names = match l.lang {
+    let names = match l {
         Lang::En => [
             "January",
             "February",
@@ -52,7 +56,7 @@ pub fn day(l: &Look, at: i64) -> String {
         ],
     };
     let name = usize::try_from(m - 1).ok().and_then(|i| names.get(i)).unwrap_or(&"?");
-    match l.lang {
+    match l {
         Lang::En => format!("{d} {name} {y}"),
         Lang::Es => format!("{d} de {name} de {y}"),
     }

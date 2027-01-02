@@ -254,8 +254,9 @@ impl App {
             return "/me".into();
         };
         // Back to an app's request: that page decides for itself.
-        let ours = ["/app", "/people", "/tokens"];
-        if u.origin().ascii_serialization() == self.cfg.origin && ours.contains(&u.path()) {
+        let ours = ["/app", "/people"];
+        let ours = ours.contains(&u.path()) || me::MAILED.contains(&u.path());
+        if ours && u.origin().ascii_serialization() == self.cfg.origin {
             return u.into();
         }
         let rd = encode(u.as_str());
@@ -349,6 +350,7 @@ pub fn router(app: Shared) -> Router {
         )
         .route("/tokens", get(app_tokens::list))
         .route("/tokens/new", get(app_tokens::new_page).post(app_tokens::new))
+        .route("/tokens/renew", get(app_tokens::renew_page).post(app_tokens::renew))
         .route("/tokens/revoke", post(app_tokens::revoke))
         // Where latchkey answered, so nginx asks the same way.
         .route("/tokens/_/verify", get(app_tokens::verify))

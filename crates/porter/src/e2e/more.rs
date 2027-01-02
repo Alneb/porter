@@ -325,7 +325,7 @@ async fn an_expired_token_takes_no_place() {
     let p = porter().await;
     p.sql(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 50)
-         INSERT INTO tokens SELECT 't' || i, CAST(i AS BLOB), 'a1', 'x', 'photos.example.org', '', 0, 0, 0, 0, 0, 5, NULL FROM n",
+         INSERT INTO tokens SELECT 't' || i, CAST(i AS BLOB), 'a1', 'x', 'photos.example.org', '', 0, 0, 0, 0, 0, 5, NULL, 0 FROM n",
     )
     .await;
     let mut b = p.browser(AWAY);
@@ -333,6 +333,111 @@ async fn an_expired_token_takes_no_place() {
     p.sql("UPDATE sessions SET second_at = first_at").await;
     let form = [("name", "Phone"), ("hosts", "photos.example.org"), ("days", "30")];
     assert!(b.send("/tokens/new", "/tokens/new", &form).await.body.contains("lk_"));
+}
+
+#[tokio::test]
+async fn a_token_is_renewed() {
+    let p = porter().await;
+    p.sql("UPDATE people SET email_ok = 1 WHERE id = 'a1'").await;
+    let mut b = p.browser(AWAY);
+    let page = "/tokens/renew?id=0123456789ab";
+    let signin = b.see(page).await.to;
+    assert!(
+        signin.starts_with("/signin?rd=") && signin.contains("renew"),
+        "{signin}"
+    );
+    b.sign_in("ana", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    let form = [("name", "Phone"), ("hosts", "photos.example.org"), ("days", "30")];
+    let made = b.send("/tokens/new", "/tokens/new", &form).await.body;
+    let token = made[made.find("lk_").unwrap()..].split('"').next().unwrap().to_string();
+    p.sql("UPDATE tokens SET id = '0123456789ab'").await;
+    let token = token.replacen(&token[3..15], "0123456789ab", 1);
+    let ask = || {
+        let r = axum::http::Request::builder()
+            .uri("/tokens/_/verify")
+            .header("x-real-ip", AWAY)
+            .header("x-latchkey-token", &token)
+            .header("x-original-url", "https://photos.example.org/")
+            .header("x-original-method", "GET");
+        p.send(r, String::new())
+    };
+    assert_eq!(ask().await.status, 204);
+    p.sql("UPDATE tokens SET until = unixepoch() - 60").await;
+    assert_eq!(ask().await.status, 401, "ended");
+    assert!(b.see("/tokens").await.body.contains(", ended"));
+
+    let form = [("id", "0123456789ab"), ("days", "90")];
+    let old = b.go("POST", "/tokens/renew", super::ORIGIN, &form).await;
+    assert_eq!(old.status, 403, "without the page's own token");
+    for days in ["0", "366", "x"] {
+        let g = b.send(page, "/tokens/renew", &[form[0], ("days", days)]).await;
+        assert_eq!(g.status, 403, "{days}");
+    }
+    assert_eq!(ask().await.status, 401);
+
+    // A second factor, and lately.
+    p.sql("UPDATE sessions SET second_at = NULL").await;
+    let g = b.see(page).await.to;
+    assert!(g.starts_with("/second?rd=") && g.contains("renew"), "{g}");
+    p.sql("UPDATE sessions SET second_at = 0, first_at = 0").await;
+    let g = b.see(page).await.to;
+    assert!(g.starts_with("/again?rd=") && g.contains("renew"), "{g}");
+    p.sql("UPDATE sessions SET first_at = unixepoch(), second_at = unixepoch()")
+        .await;
+
+    // Somebody else's is as if it were not there.
+    let mut other = p.browser(AWAY);
+    other.sign_in("admin", "right password", "").await;
+    p.sql("UPDATE sessions SET second_at = first_at").await;
+    assert_eq!(other.see(page).await.to, "/tokens");
+    let before = p.letters().await.len();
+    let sent = other.send("/tokens/new", "/tokens/renew", &form).await;
+    assert!(sent.to == "/tokens" && ask().await.status == 401);
+
+    assert_eq!(b.send(page, "/tokens/renew", &form).await.to, "/tokens");
+    assert_eq!(ask().await.status, 204, "the same token again");
+    let mails = p.letters().await;
+    assert_eq!(mails.len(), before + 1);
+}
+
+#[tokio::test]
+async fn people_hear_that_tokens_end() {
+    let p = porter().await;
+    p.sql(
+        "UPDATE people SET email_ok = 1, lang = 'es' WHERE id = 'a1';
+         INSERT INTO backup_emails (person, email, ok) VALUES ('a1', 'spare@example.net', 1), ('a1', 'no@example.net', 0);
+         INSERT INTO tokens (id, hash, person, name, hosts, paths, read_only, home_only, basic, identity, created, until)
+         SELECT i, CAST(i AS BLOB), who, name, 'photos.example.org', '', 0, 0, 0, 0, 0, until FROM (
+           SELECT '1' AS i, 'a1' AS who, 'Phone' AS name, 1000000 AS until
+           UNION ALL SELECT '2', 'a1', 'Feeds', 1200000 UNION ALL SELECT '3', 'b2', 'Silent', 1000000)",
+    )
+    .await;
+    const DAY: i64 = store::DAY;
+    let at = |now: i64| crate::app_tokens::remind(&p.app, now);
+    at(1_000_000 - 8 * DAY).await.unwrap();
+    assert!(p.letters().await.is_empty(), "too early");
+    at(1_000_000 - 7 * DAY).await.unwrap();
+    at(1_000_000 - 7 * DAY + 3600).await.unwrap();
+    let all = p.letters().await;
+    assert_eq!(all.len(), 2, "once, to both confirmed addresses; bob has none");
+    assert!(
+        all[0].subject.contains("caduca pronto"),
+        "in the language of the pages they saw"
+    );
+    assert!(all[0].text.contains("Phone: ") && all[0].text.contains("/tokens/renew?id=1\n"));
+    at(1_000_000 - 3600).await.unwrap();
+    assert_eq!(p.letters().await.len(), 4, "the day before, both tokens in one mail");
+    let last = p.letters().await.pop().unwrap().text;
+    assert!(
+        last.contains("Phone: ") && last.contains("Feeds: ") && last.contains("/tokens\n"),
+        "{last}"
+    );
+    p.sql("UPDATE people SET email_ok = 1 WHERE id = 'b2'").await;
+    at(1_000_000 - 1800).await.unwrap();
+    assert_eq!(p.letters().await.len(), 5, "bob, once there is an address for it");
+    at(1_000_001).await.unwrap();
+    assert_eq!(p.letters().await.len(), 5);
 }
 
 /// Two accounts in one browser: both stay known in it, and each keeps its own end.

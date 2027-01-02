@@ -28,6 +28,11 @@ impl Lang {
         self.t("en", "es")
     }
 
+    /// What `code` wrote down.
+    pub fn from_code(code: Option<&str>) -> Self {
+        if code == Some("es") { Lang::Es } else { Lang::En }
+    }
+
     pub fn t<'a>(self, en: &'a str, es: &'a str) -> &'a str {
         match self {
             Lang::En => en,
